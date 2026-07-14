@@ -1,0 +1,28 @@
+# Build outputs
+x64/
+Debug/
+Release/
+*.obj
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.tlog
+*.lastbuildstate
+
+# Visual Studio user files
+.vs/
+*.user
+*.suo
+
+# Local Creo/runtime files
+HANDOFF.md
+config.pro
+protk.dat
+*.log
+trail.txt.*
+
+# Local/copyrighted documentation copies
+docs/*.pdf
+docs/*.txt

@@ -1,0 +1,8 @@
+PanelDrawingsCreate
+Create Panel Drawings
+#
+#
+PanelDrawingsHelp
+Create panel drawings from the active generic model
+#
+#
