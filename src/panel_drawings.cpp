@@ -74,6 +74,7 @@ struct DrawingViewLayout
 {
     ProView view = nullptr;
     int view_id = 0;
+    ProViewType view_type = PRO_VIEW_GENERAL;
     ProView scale_view = nullptr;
     int scale_view_id = 0;
     int sheet = 0;
@@ -85,6 +86,12 @@ struct ViewScaleRequest
     ProView view = nullptr;
     int view_id = 0;
     double factor = 1.0;
+};
+
+struct ViewOutlineMeasurement
+{
+    const DrawingViewLayout* layout = nullptr;
+    ProPoint3d outline[2] = {};
 };
 
 struct PendingDrawingLayout
@@ -102,6 +109,11 @@ bool g_layout_action_pending = false;
 
 constexpr double kOutlineTolerance = 0.1;
 constexpr double kViewFitInset = 0.95;
+constexpr double kScaleProbeFactor = 1.10;
+constexpr double kScaleProbeSensitivity = 0.005;
+constexpr double kMaxViewScaleUp = 4.0;
+constexpr double kScaleChangeTolerance = 0.005;
+constexpr double kGroupedViewTargetExpansion = 1.50;
 
 template <size_t N>
 void CopyWide(wchar_t (&target)[N], const std::wstring& source)
@@ -481,6 +493,33 @@ bool OutlinesOverlap(const ProPoint3d left[2], const ProPoint3d right[2])
         left[1][1] > right[0][1] + kOutlineTolerance;
 }
 
+bool IsProjectionChild(const DrawingViewLayout& layout)
+{
+    return layout.view != layout.scale_view &&
+        (layout.view_type == PRO_VIEW_PROJECTION ||
+            layout.view_type == PRO_VIEW_AUXILIARY);
+}
+
+bool IsGroupedScaleController(
+    const std::vector<DrawingViewLayout>& layouts,
+    int sheet,
+    ProView scale_view)
+{
+    int count = 0;
+    for (const DrawingViewLayout& layout : layouts)
+    {
+        if (layout.sheet == sheet && layout.scale_view == scale_view)
+        {
+            ++count;
+            if (count > 1)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::vector<DrawingViewLayout> CaptureDrawingViewLayout(ProDrawing drawing, FILE* log)
 {
     std::vector<DrawingViewLayout> layouts;
@@ -505,6 +544,8 @@ std::vector<DrawingViewLayout> CaptureDrawingViewLayout(ProDrawing drawing, FILE
 
             const ProError sheet_err = ProDrawingViewSheetGet(drawing, layout.view, &layout.sheet);
             const ProError outline_err = ProDrawingViewOutlineGet(drawing, layout.view, layout.outline);
+            const ProError type_err =
+                ProDrawingViewTypeGet(drawing, layout.view, &layout.view_type);
             ProDrawingViewIdGet(drawing, layout.view, &layout.view_id);
             for (int depth = 0; depth < 32; ++depth)
             {
@@ -529,8 +570,10 @@ std::vector<DrawingViewLayout> CaptureDrawingViewLayout(ProDrawing drawing, FILE
             }
 
             Log(log,
-                "  view layout target id=%d scale_view=%d sheet=%d outline=(%.3f,%.3f)-(%.3f,%.3f)\n",
+                "  view layout target id=%d type=%d type_status=%d scale_view=%d sheet=%d outline=(%.3f,%.3f)-(%.3f,%.3f)\n",
                 layout.view_id,
+                static_cast<int>(layout.view_type),
+                type_err,
                 layout.scale_view_id,
                 layout.sheet,
                 layout.outline[0][0],
@@ -568,6 +611,237 @@ bool RegenerateDrawingSheets(ProDrawing drawing, FILE* log)
         success = success && regen_err == PRO_TK_NO_ERROR;
     }
     return success;
+}
+
+int EnlargeDrawingViewsToTargets(
+    ProDrawing drawing,
+    const std::vector<DrawingViewLayout>& layouts,
+    int sheet,
+    FILE* log)
+{
+    std::vector<ViewScaleRequest> controllers;
+    for (const DrawingViewLayout& layout : layouts)
+    {
+        if (layout.sheet != sheet)
+        {
+            continue;
+        }
+
+        const auto existing = std::find_if(
+            controllers.begin(),
+            controllers.end(),
+            [&layout](const ViewScaleRequest& request) {
+                return request.view == layout.scale_view;
+            });
+        if (existing == controllers.end())
+        {
+            ViewScaleRequest request;
+            request.view = layout.scale_view;
+            request.view_id = layout.scale_view_id;
+            controllers.push_back(request);
+        }
+    }
+
+    int failures = 0;
+    for (const ViewScaleRequest& controller : controllers)
+    {
+        double current_scale = 0.0;
+        const ProError scale_err =
+            ProDrawingViewScaleGet(drawing, controller.view, &current_scale);
+        if (scale_err != PRO_TK_NO_ERROR || current_scale <= 0.0)
+        {
+            ++failures;
+            Log(log, "  WARN view layout enlarge scale id=%d status=%d\n",
+                controller.view_id, scale_err);
+            continue;
+        }
+
+        std::vector<ViewOutlineMeasurement> measurements;
+        for (const DrawingViewLayout& layout : layouts)
+        {
+            if (layout.sheet != sheet || layout.scale_view != controller.view)
+            {
+                continue;
+            }
+
+            ViewOutlineMeasurement measurement;
+            measurement.layout = &layout;
+            const ProError outline_err =
+                ProDrawingViewOutlineGet(drawing, layout.view, measurement.outline);
+            if (outline_err != PRO_TK_NO_ERROR)
+            {
+                ++failures;
+                Log(log, "  WARN view layout enlarge baseline id=%d status=%d\n",
+                    layout.view_id, outline_err);
+                continue;
+            }
+            measurements.push_back(measurement);
+        }
+        if (measurements.empty())
+        {
+            continue;
+        }
+        const bool grouped_controller = measurements.size() > 1;
+
+        const double probe_scale = current_scale * kScaleProbeFactor;
+        const ProError probe_err =
+            ProDrawingViewScaleSet(drawing, controller.view, probe_scale);
+        if (probe_err != PRO_TK_NO_ERROR)
+        {
+            ++failures;
+            Log(log, "  WARN view layout enlarge probe id=%d old=%.6f probe=%.6f status=%d\n",
+                controller.view_id, current_scale, probe_scale, probe_err);
+            continue;
+        }
+        ProDwgSheetRegenerate(drawing, sheet);
+
+        bool responds_to_scale = false;
+        double maximum_scale = current_scale * kMaxViewScaleUp;
+        for (const ViewOutlineMeasurement& measurement : measurements)
+        {
+            ProPoint3d probe_outline[2] = {};
+            const ProError outline_err =
+                ProDrawingViewOutlineGet(drawing, measurement.layout->view, probe_outline);
+            if (outline_err != PRO_TK_NO_ERROR)
+            {
+                ++failures;
+                Log(log, "  WARN view layout enlarge probe measure id=%d status=%d\n",
+                    measurement.layout->view_id, outline_err);
+                continue;
+            }
+
+            const double baseline_extents[2] = {
+                OutlineWidth(measurement.outline),
+                OutlineHeight(measurement.outline)};
+            const double probe_extents[2] = {
+                OutlineWidth(probe_outline),
+                OutlineHeight(probe_outline)};
+            const double target_extents[2] = {
+                OutlineWidth(measurement.layout->outline),
+                OutlineHeight(measurement.layout->outline)};
+            const int dominant_coordinate =
+                target_extents[0] >= target_extents[1] ? 0 : 1;
+
+            for (int coordinate = 0; coordinate < 2; ++coordinate)
+            {
+                if (grouped_controller && coordinate != dominant_coordinate)
+                {
+                    continue;
+                }
+
+                const double extent_change =
+                    probe_extents[coordinate] - baseline_extents[coordinate];
+                const double sensitivity = std::max(
+                    kOutlineTolerance,
+                    baseline_extents[coordinate] * kScaleProbeSensitivity);
+                if (extent_change <= sensitivity)
+                {
+                    continue;
+                }
+
+                responds_to_scale = true;
+                const double target_extent = target_extents[coordinate] *
+                    (grouped_controller ? kGroupedViewTargetExpansion : 1.0);
+                const double available_growth =
+                    target_extent - baseline_extents[coordinate];
+                const double scale_limit = current_scale +
+                    available_growth * (probe_scale - current_scale) / extent_change;
+                maximum_scale = std::min(maximum_scale, scale_limit);
+            }
+        }
+
+        double new_scale = current_scale;
+        if (responds_to_scale &&
+            maximum_scale > current_scale * (1.0 + kScaleChangeTolerance))
+        {
+            const double limited_scale = std::min(
+                maximum_scale,
+                current_scale * kMaxViewScaleUp);
+            new_scale = current_scale +
+                (limited_scale - current_scale) * kViewFitInset;
+        }
+
+        const ProError set_err =
+            ProDrawingViewScaleSet(drawing, controller.view, new_scale);
+        Log(log,
+            "  view layout enlarge controller=%d grouped=%d old=%.6f probe=%.6f limit=%.6f new=%.6f responsive=%d status=%d\n",
+            controller.view_id,
+            grouped_controller ? 1 : 0,
+            current_scale,
+            probe_scale,
+            maximum_scale,
+            new_scale,
+            responds_to_scale ? 1 : 0,
+            set_err);
+        if (set_err != PRO_TK_NO_ERROR)
+        {
+            ++failures;
+            continue;
+        }
+        ProDwgSheetRegenerate(drawing, sheet);
+
+        double correction = 1.0;
+        for (const ViewOutlineMeasurement& measurement : measurements)
+        {
+            ProPoint3d enlarged_outline[2] = {};
+            const ProError outline_err =
+                ProDrawingViewOutlineGet(drawing, measurement.layout->view, enlarged_outline);
+            if (outline_err != PRO_TK_NO_ERROR)
+            {
+                ++failures;
+                continue;
+            }
+
+            const double target_extents[2] = {
+                OutlineWidth(measurement.layout->outline),
+                OutlineHeight(measurement.layout->outline)};
+            const double enlarged_extents[2] = {
+                OutlineWidth(enlarged_outline),
+                OutlineHeight(enlarged_outline)};
+            const int dominant_coordinate =
+                target_extents[0] >= target_extents[1] ? 0 : 1;
+            for (int coordinate = 0; coordinate < 2; ++coordinate)
+            {
+                if (grouped_controller && coordinate != dominant_coordinate)
+                {
+                    continue;
+                }
+
+                const double target_extent = target_extents[coordinate] *
+                    (grouped_controller ? kGroupedViewTargetExpansion : 1.0);
+                if (enlarged_extents[coordinate] >
+                    target_extent + kOutlineTolerance)
+                {
+                    correction = std::min(
+                        correction,
+                        target_extent / enlarged_extents[coordinate]);
+                }
+            }
+        }
+
+        if (correction < 1.0)
+        {
+            const double corrected_scale = new_scale * correction * kViewFitInset;
+            const ProError correction_err =
+                ProDrawingViewScaleSet(drawing, controller.view, corrected_scale);
+            Log(log,
+                "  view layout enlarge correction controller=%d old=%.6f new=%.6f factor=%.6f status=%d\n",
+                controller.view_id,
+                new_scale,
+                corrected_scale,
+                correction,
+                correction_err);
+            if (correction_err != PRO_TK_NO_ERROR)
+            {
+                ++failures;
+            }
+            else
+            {
+                ProDwgSheetRegenerate(drawing, sheet);
+            }
+        }
+    }
+    return failures;
 }
 
 bool RestoreDrawingViewLayout(
@@ -712,6 +986,9 @@ bool RestoreDrawingViewLayout(
             ProDwgSheetRegenerate(drawing, sheet);
         }
 
+        scale_failures +=
+            EnlargeDrawingViewsToTargets(drawing, layouts, sheet, log);
+
         for (int pass = 0; pass < 2; ++pass)
         {
             bool view_moved = false;
@@ -722,6 +999,9 @@ bool RestoreDrawingViewLayout(
                     continue;
                 }
 
+                const bool grouped_controller = IsGroupedScaleController(
+                    layouts, sheet, layout.scale_view);
+
                 ProPoint3d current_outline[2] = {};
                 const ProError outline_err =
                     ProDrawingViewOutlineGet(drawing, layout.view, current_outline);
@@ -731,10 +1011,94 @@ bool RestoreDrawingViewLayout(
                     continue;
                 }
 
-                ProVector move = {
-                    OutlineCenter(layout.outline, 0) - OutlineCenter(current_outline, 0),
-                    OutlineCenter(layout.outline, 1) - OutlineCenter(current_outline, 1),
-                    0.0};
+                ProVector move = {};
+                if (grouped_controller && layout.view == layout.scale_view)
+                {
+                    move[0] = layout.outline[0][0] - current_outline[0][0];
+                    move[1] = OutlineCenter(layout.outline, 1) -
+                        OutlineCenter(current_outline, 1);
+                }
+                else if (grouped_controller && IsProjectionChild(layout))
+                {
+                    const DrawingViewLayout* root_layout = nullptr;
+                    for (const DrawingViewLayout& candidate : layouts)
+                    {
+                        if (candidate.sheet == sheet &&
+                            candidate.view == layout.scale_view)
+                        {
+                            root_layout = &candidate;
+                            break;
+                        }
+                    }
+
+                    const bool vertically_aligned = root_layout != nullptr &&
+                        std::abs(OutlineCenter(layout.outline, 0) -
+                            OutlineCenter(root_layout->outline, 0)) <=
+                            kOutlineTolerance;
+                    if (vertically_aligned)
+                    {
+                        ProPoint3d root_outline[2] = {};
+                        const ProError root_outline_err =
+                            ProDrawingViewOutlineGet(
+                                drawing, root_layout->view, root_outline);
+                        if (root_outline_err == PRO_TK_NO_ERROR)
+                        {
+                            move[0] = OutlineCenter(root_outline, 0) -
+                                OutlineCenter(current_outline, 0);
+                        }
+                    }
+                    else
+                    {
+                        const DrawingViewLayout* reference_layout = nullptr;
+                        double reference_right = -1.0e30;
+                        for (const DrawingViewLayout& candidate : layouts)
+                        {
+                            if (candidate.sheet != sheet ||
+                                candidate.scale_view != layout.scale_view ||
+                                candidate.view == layout.view ||
+                                std::abs(OutlineCenter(candidate.outline, 1) -
+                                    OutlineCenter(layout.outline, 1)) >
+                                    kOutlineTolerance ||
+                                candidate.outline[1][0] >
+                                    layout.outline[0][0] + kOutlineTolerance)
+                            {
+                                continue;
+                            }
+                            if (candidate.outline[1][0] > reference_right)
+                            {
+                                reference_layout = &candidate;
+                                reference_right = candidate.outline[1][0];
+                            }
+                        }
+
+                        if (reference_layout != nullptr)
+                        {
+                            ProPoint3d reference_outline[2] = {};
+                            const ProError reference_err =
+                                ProDrawingViewOutlineGet(
+                                    drawing,
+                                    reference_layout->view,
+                                    reference_outline);
+                            if (reference_err == PRO_TK_NO_ERROR)
+                            {
+                                const double original_gap =
+                                    layout.outline[0][0] -
+                                    reference_layout->outline[1][0];
+                                move[0] = reference_outline[1][0] +
+                                    original_gap - current_outline[0][0];
+                            }
+                        }
+                    }
+                    move[1] = OutlineCenter(layout.outline, 1) -
+                        OutlineCenter(current_outline, 1);
+                }
+                else
+                {
+                    move[0] = OutlineCenter(layout.outline, 0) -
+                        OutlineCenter(current_outline, 0);
+                    move[1] = OutlineCenter(layout.outline, 1) -
+                        OutlineCenter(current_outline, 1);
+                }
                 if (std::abs(move[0]) <= kOutlineTolerance &&
                     std::abs(move[1]) <= kOutlineTolerance)
                 {
@@ -774,11 +1138,37 @@ bool RestoreDrawingViewLayout(
             DrawingViewLayout final_layout = layout;
             const ProError outline_err =
                 ProDrawingViewOutlineGet(drawing, layout.view, final_layout.outline);
-            const bool fits = outline_err == PRO_TK_NO_ERROR &&
-                final_layout.outline[0][0] >= layout.outline[0][0] - kOutlineTolerance &&
-                final_layout.outline[0][1] >= layout.outline[0][1] - kOutlineTolerance &&
-                final_layout.outline[1][0] <= layout.outline[1][0] + kOutlineTolerance &&
-                final_layout.outline[1][1] <= layout.outline[1][1] + kOutlineTolerance;
+            const bool grouped_controller = IsGroupedScaleController(
+                layouts, sheet, layout.scale_view);
+            const bool keep_group_position = grouped_controller &&
+                (layout.view == layout.scale_view || IsProjectionChild(layout));
+            bool fits = false;
+            if (outline_err == PRO_TK_NO_ERROR && keep_group_position)
+            {
+                const double target_extents[2] = {
+                    OutlineWidth(layout.outline),
+                    OutlineHeight(layout.outline)};
+                const double final_extents[2] = {
+                    OutlineWidth(final_layout.outline),
+                    OutlineHeight(final_layout.outline)};
+                const int dominant_coordinate =
+                    target_extents[0] >= target_extents[1] ? 0 : 1;
+                fits = final_extents[dominant_coordinate] <=
+                    target_extents[dominant_coordinate] *
+                        kGroupedViewTargetExpansion + kOutlineTolerance;
+            }
+            else if (outline_err == PRO_TK_NO_ERROR)
+            {
+                fits =
+                    final_layout.outline[0][0] >=
+                        layout.outline[0][0] - kOutlineTolerance &&
+                    final_layout.outline[0][1] >=
+                        layout.outline[0][1] - kOutlineTolerance &&
+                    final_layout.outline[1][0] <=
+                        layout.outline[1][0] + kOutlineTolerance &&
+                    final_layout.outline[1][1] <=
+                        layout.outline[1][1] + kOutlineTolerance;
+            }
             Log(log,
                 "  view layout result id=%d fits=%d outline=(%.3f,%.3f)-(%.3f,%.3f)\n",
                 layout.view_id,
