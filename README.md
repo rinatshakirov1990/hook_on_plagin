@@ -32,11 +32,15 @@ directory.
 ## View fitting
 
 Before model replacement, the plugin records the outline and center of every
-template view. After replacement it scales down each root view and its
-projection group when needed, restores view centers, and verifies that final
-outlines stay inside their original non-overlapping zones. Creo requires these
-operations in the active drawing window, so drawings are finalized one by one
-through an event-loop callback after the command returns.
+template view. After replacement it fits each root view and its projection
+group to the available layout area. Oversized views are reduced; undersized
+projection groups may use up to 150 percent of the template view's dominant
+extent so they fill nearby whitespace. A small scale probe determines which
+outlines actually follow the root scale. Projection children keep their
+relative positions while detail views return to their template centers, and
+the final layout is checked for overlaps. Creo requires these operations in
+the active drawing window, so drawings are finalized one by one through an
+event-loop callback after the command returns.
 
 ## Build
 
