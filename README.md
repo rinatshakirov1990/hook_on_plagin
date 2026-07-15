@@ -1,7 +1,7 @@
 # panel_drawings
 
-Creo 8 Pro/TOOLKIT DLL that creates one drawing for every non-flat instance of
-the active generic panel model.
+Creo 8 Pro/TOOLKIT DLL that creates drawings for manually selected non-flat
+instances of the active generic panel model.
 
 ## Required model and template setup
 
@@ -23,11 +23,14 @@ TEMPLATE MY_PANEL_TEMPLATE
 FLAT_SUFFIX _FLAT
 ```
 
-The plugin skips flat-state rows. For each normal row it retrieves both the
-normal and matching flat models, creates `<instance>.drw`, replaces the generic
-models in the template, regenerates every sheet, fits every view inside its
-original template zone, and saves the drawing in the current Creo working
-directory.
+When the command starts, the plugin shows a multiple-selection dialog containing
+the normal Family Table instances. Nothing is selected by default. Select the
+required rows (or use **Select all**) and press **Create**. The plugin skips
+flat-state rows and processes only the selected normal instances. For each one
+it retrieves both the normal and matching flat models, creates `<instance>.drw`,
+replaces the generic models in the template, regenerates every sheet, fits every
+view inside its original template zone, and saves the drawing in the current
+Creo working directory.
 
 ## View fitting
 

@@ -13,6 +13,9 @@
 #include <ProTKRunTime.h>
 #include <ProUICmd.h>
 #include <ProUIDialog.h>
+#include <ProUILabel.h>
+#include <ProUIList.h>
+#include <ProUIPushbutton.h>
 #include <ProUtil.h>
 #include <ProWindows.h>
 
@@ -20,6 +23,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <iterator>
@@ -35,6 +39,16 @@ constexpr wchar_t kLogPath[] =
     L"C:\\\u0421++\\plagin_creo_8\\hook_on_plagin\\panel_drawings.log";
 constexpr wchar_t kMessageFile[] = L"panel_drawings.txt";
 constexpr char kCommandIcon[] = "panel_drawings.png";
+constexpr char kInstanceDialog[] = "panel_drawings_instances";
+constexpr char kInstanceList[] = "panel_drawings_instance_list";
+constexpr char kInstanceInstruction[] = "panel_drawings_instruction";
+constexpr char kInstanceSelectAll[] = "panel_drawings_select_all";
+constexpr char kInstanceClear[] = "panel_drawings_clear";
+constexpr char kInstanceCreate[] = "panel_drawings_create";
+constexpr char kInstanceCancel[] = "panel_drawings_cancel";
+
+constexpr int kInstanceDialogCancelled = 0;
+constexpr int kInstanceDialogConfirmed = 1;
 
 struct TemplateRule
 {
@@ -61,6 +75,28 @@ struct VisitContext
     int skipped = 0;
     int failed = 0;
     FILE* log = nullptr;
+};
+
+struct InstanceNameCollection
+{
+    const TemplateConfig* config = nullptr;
+    std::vector<std::wstring>* names = nullptr;
+    int auxiliary_skipped = 0;
+    FILE* log = nullptr;
+};
+
+struct InstanceSelectionDialogData
+{
+    std::vector<std::string> internal_names;
+    std::vector<char*> internal_name_ptrs;
+    FILE* log = nullptr;
+};
+
+enum class InstanceSelectionResult
+{
+    Confirmed,
+    Cancelled,
+    Failed
 };
 
 struct DimensionSearch
@@ -1375,6 +1411,317 @@ bool IsFlatStateInstance(ProFaminstance* instance)
     return err == PRO_TK_NO_ERROR && is_flat == PRO_B_TRUE;
 }
 
+ProError CollectSelectableInstance(
+    ProFaminstance* instance,
+    ProError status,
+    ProAppData data)
+{
+    if (status != PRO_TK_NO_ERROR || instance == nullptr || data == nullptr)
+    {
+        return PRO_TK_NO_ERROR;
+    }
+
+    InstanceNameCollection* collection =
+        reinterpret_cast<InstanceNameCollection*>(data);
+    if (collection->config == nullptr || collection->names == nullptr)
+    {
+        return PRO_TK_BAD_INPUTS;
+    }
+
+    const std::wstring instance_name = instance->name;
+    if (IsFlatStateInstance(instance) ||
+        EndsWithName(instance_name, collection->config->flat_suffix))
+    {
+        ++collection->auxiliary_skipped;
+        Log(collection->log, "SKIP auxiliary flat instance: %S\n",
+            instance_name.c_str());
+        return PRO_TK_NO_ERROR;
+    }
+
+    collection->names->push_back(instance_name);
+    return PRO_TK_NO_ERROR;
+}
+
+void InstanceDialogConfirmAction(char* dialog, char*, ProAppData)
+{
+    int selection_count = 0;
+    char** selections = nullptr;
+    const ProError err = ProUIListSelectednamesGet(
+        dialog,
+        const_cast<char*>(kInstanceList),
+        &selection_count,
+        &selections);
+
+    if (selections != nullptr)
+    {
+        ProStringarrayFree(selections, selection_count);
+    }
+
+    if (err == PRO_TK_NO_ERROR && selection_count > 0)
+    {
+        ProUIDialogExit(dialog, kInstanceDialogConfirmed);
+        return;
+    }
+
+    wchar_t instruction[] =
+        L"\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0445\u043e\u0442\u044f \u0431\u044b \u043e\u0434\u0438\u043d \u044d\u043a\u0437\u0435\u043c\u043f\u043b\u044f\u0440.";
+    ProUILabelTextSet(
+        dialog,
+        const_cast<char*>(kInstanceInstruction),
+        instruction);
+}
+
+void InstanceDialogCancelAction(char* dialog, char*, ProAppData)
+{
+    ProUIDialogExit(dialog, kInstanceDialogCancelled);
+}
+
+void InstanceDialogSelectAllAction(char* dialog, char*, ProAppData data)
+{
+    InstanceSelectionDialogData* dialog_data =
+        reinterpret_cast<InstanceSelectionDialogData*>(data);
+    if (dialog_data == nullptr || dialog_data->internal_name_ptrs.empty())
+    {
+        return;
+    }
+
+    const ProError err = ProUIListSelectednamesSet(
+        dialog,
+        const_cast<char*>(kInstanceList),
+        static_cast<int>(dialog_data->internal_name_ptrs.size()),
+        dialog_data->internal_name_ptrs.data());
+    Log(dialog_data->log, "Instance dialog select all status=%d\n", err);
+}
+
+void InstanceDialogClearAction(char* dialog, char*, ProAppData data)
+{
+    InstanceSelectionDialogData* dialog_data =
+        reinterpret_cast<InstanceSelectionDialogData*>(data);
+    char* empty_selection = nullptr;
+    const ProError err = ProUIListSelectednamesSet(
+        dialog,
+        const_cast<char*>(kInstanceList),
+        0,
+        &empty_selection);
+    Log(dialog_data != nullptr ? dialog_data->log : nullptr,
+        "Instance dialog clear selection status=%d\n", err);
+}
+
+InstanceSelectionResult SelectInstancesForDrawing(
+    const std::vector<std::wstring>& available_instances,
+    std::vector<std::wstring>* selected_instances,
+    FILE* log)
+{
+    if (available_instances.empty() || selected_instances == nullptr)
+    {
+        return InstanceSelectionResult::Failed;
+    }
+
+    selected_instances->clear();
+
+    InstanceSelectionDialogData dialog_data;
+    dialog_data.log = log;
+    dialog_data.internal_names.reserve(available_instances.size());
+    for (size_t i = 0; i < available_instances.size(); ++i)
+    {
+        dialog_data.internal_names.push_back("instance_" + std::to_string(i));
+    }
+
+    dialog_data.internal_name_ptrs.reserve(dialog_data.internal_names.size());
+    for (std::string& name : dialog_data.internal_names)
+    {
+        dialog_data.internal_name_ptrs.push_back(name.data());
+    }
+
+    std::vector<wchar_t*> labels;
+    labels.reserve(available_instances.size());
+    for (const std::wstring& instance_name : available_instances)
+    {
+        labels.push_back(const_cast<wchar_t*>(instance_name.c_str()));
+    }
+
+    ProError err = ProUIDialogCreate(
+        const_cast<char*>(kInstanceDialog),
+        const_cast<char*>(kInstanceDialog));
+    if (err != PRO_TK_NO_ERROR)
+    {
+        Log(log, "FAIL create instance selection dialog, status=%d\n", err);
+        return InstanceSelectionResult::Failed;
+    }
+
+    auto Configure = [log](ProError status, const char* operation) {
+        if (status != PRO_TK_NO_ERROR)
+        {
+            Log(log, "FAIL configure instance dialog: %s status=%d\n",
+                operation, status);
+            return false;
+        }
+        return true;
+    };
+
+    wchar_t title[] =
+        L"\u0412\u044b\u0431\u043e\u0440 \u044d\u043a\u0437\u0435\u043c\u043f\u043b\u044f\u0440\u043e\u0432 \u0434\u043b\u044f \u0447\u0435\u0440\u0442\u0435\u0436\u0435\u0439";
+    wchar_t instruction[] =
+        L"\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u044d\u043a\u0437\u0435\u043c\u043f\u043b\u044f\u0440\u044b \u0441\u0435\u043c\u0435\u0439\u0441\u0442\u0432\u0430, \u0434\u043b\u044f \u043a\u043e\u0442\u043e\u0440\u044b\u0445 \u043d\u0443\u0436\u043d\u043e \u0441\u043e\u0437\u0434\u0430\u0442\u044c \u0447\u0435\u0440\u0442\u0435\u0436\u0438.";
+    wchar_t select_all_text[] =
+        L"\u0412\u044b\u0431\u0440\u0430\u0442\u044c \u0432\u0441\u0435";
+    wchar_t clear_text[] =
+        L"\u0421\u043d\u044f\u0442\u044c \u0432\u044b\u0431\u043e\u0440";
+    wchar_t create_text[] =
+        L"\u0421\u043e\u0437\u0434\u0430\u0442\u044c";
+    wchar_t cancel_text[] =
+        L"\u041e\u0442\u043c\u0435\u043d\u0430";
+
+    const int instance_count = static_cast<int>(available_instances.size());
+    const int visible_rows = std::min(18, std::max(6, instance_count));
+
+    const bool configured =
+        Configure(ProUIDialogTitleSet(
+            const_cast<char*>(kInstanceDialog), title), "dialog title") &&
+        Configure(ProUIDialogAboveactivewindowSet(
+            const_cast<char*>(kInstanceDialog), PRO_B_TRUE), "dialog foreground") &&
+        Configure(ProUILabelTextSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceInstruction),
+            instruction), "instruction label") &&
+        Configure(ProUIPushbuttonTextSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceSelectAll),
+            select_all_text), "select all label") &&
+        Configure(ProUIPushbuttonTextSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceClear),
+            clear_text), "clear label") &&
+        Configure(ProUIPushbuttonTextSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceCreate),
+            create_text), "create label") &&
+        Configure(ProUIPushbuttonTextSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceCancel),
+            cancel_text), "cancel label") &&
+        Configure(ProUIListSelectionpolicySet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceList),
+            PROUISELPOLICY_MULTIPLE), "list selection policy") &&
+        Configure(ProUIListNamesSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceList),
+            instance_count,
+            dialog_data.internal_name_ptrs.data()), "list names") &&
+        Configure(ProUIListLabelsSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceList),
+            instance_count,
+            labels.data()), "list labels") &&
+        Configure(ProUIListVisiblerowsSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceList),
+            visible_rows), "visible list rows") &&
+        Configure(ProUIListMinrowsSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceList),
+            6), "minimum list rows") &&
+        Configure(ProUIListMincolumnsSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceList),
+            36), "minimum list columns") &&
+        Configure(ProUIPushbuttonActivateActionSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceSelectAll),
+            InstanceDialogSelectAllAction,
+            reinterpret_cast<ProAppData>(&dialog_data)), "select all action") &&
+        Configure(ProUIPushbuttonActivateActionSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceClear),
+            InstanceDialogClearAction,
+            reinterpret_cast<ProAppData>(&dialog_data)), "clear action") &&
+        Configure(ProUIPushbuttonActivateActionSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceCreate),
+            InstanceDialogConfirmAction,
+            nullptr), "create action") &&
+        Configure(ProUIPushbuttonActivateActionSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceCancel),
+            InstanceDialogCancelAction,
+            nullptr), "cancel action") &&
+        Configure(ProUIDialogCloseActionSet(
+            const_cast<char*>(kInstanceDialog),
+            InstanceDialogCancelAction,
+            nullptr), "dialog close action") &&
+        Configure(ProUIDialogDefaultbuttonSet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceCreate)), "default button");
+
+    if (!configured)
+    {
+        ProUIDialogDestroy(const_cast<char*>(kInstanceDialog));
+        return InstanceSelectionResult::Failed;
+    }
+
+    int exit_status = kInstanceDialogCancelled;
+    err = ProUIDialogActivate(
+        const_cast<char*>(kInstanceDialog),
+        &exit_status);
+    if (err != PRO_TK_NO_ERROR)
+    {
+        Log(log, "FAIL activate instance selection dialog, status=%d\n", err);
+        ProUIDialogDestroy(const_cast<char*>(kInstanceDialog));
+        return InstanceSelectionResult::Failed;
+    }
+
+    if (exit_status == kInstanceDialogConfirmed)
+    {
+        int selection_count = 0;
+        char** selections = nullptr;
+        err = ProUIListSelectednamesGet(
+            const_cast<char*>(kInstanceDialog),
+            const_cast<char*>(kInstanceList),
+            &selection_count,
+            &selections);
+        if (err == PRO_TK_NO_ERROR && selections != nullptr && selection_count > 0)
+        {
+            for (size_t i = 0; i < dialog_data.internal_names.size(); ++i)
+            {
+                const auto selected = std::find_if(
+                    selections,
+                    selections + selection_count,
+                    [&dialog_data, i](const char* selection) {
+                        return selection != nullptr &&
+                            strcmp(selection, dialog_data.internal_names[i].c_str()) == 0;
+                    });
+                if (selected != selections + selection_count)
+                {
+                    selected_instances->push_back(available_instances[i]);
+                }
+            }
+        }
+
+        if (selections != nullptr)
+        {
+            ProStringarrayFree(selections, selection_count);
+        }
+
+        if (err != PRO_TK_NO_ERROR || selected_instances->empty())
+        {
+            Log(log, "FAIL read selected instances, status=%d count=%d\n",
+                err, selection_count);
+            ProUIDialogDestroy(const_cast<char*>(kInstanceDialog));
+            return InstanceSelectionResult::Failed;
+        }
+    }
+
+    const ProError destroy_err =
+        ProUIDialogDestroy(const_cast<char*>(kInstanceDialog));
+    Log(log, "Instance selection dialog exit=%d destroy_status=%d selected=%zu\n",
+        exit_status, destroy_err, selected_instances->size());
+
+    return exit_status == kInstanceDialogConfirmed
+        ? InstanceSelectionResult::Confirmed
+        : InstanceSelectionResult::Cancelled;
+}
+
 bool RetrieveFlatInstanceModel(
     ProFamtable* family_table,
     const std::wstring& flat_instance_name,
@@ -1792,9 +2139,95 @@ int RunPanelDrawings()
         return 0;
     }
 
-    err = ProFamtableInstanceVisit(&family_table, ProcessInstance, nullptr, reinterpret_cast<ProAppData>(&context));
-    Log(log, "Visit done: queued=%d skipped=%d failed=%d visit_status=%d\n",
-        context.queued, context.skipped, context.failed, err);
+    std::vector<std::wstring> available_instances;
+    InstanceNameCollection collection;
+    collection.config = &context.config;
+    collection.names = &available_instances;
+    collection.log = log;
+
+    err = ProFamtableInstanceVisit(
+        &family_table,
+        CollectSelectableInstance,
+        nullptr,
+        reinterpret_cast<ProAppData>(&collection));
+    if (err != PRO_TK_NO_ERROR)
+    {
+        Log(log, "FAIL collect family table instances, status=%d\n", err);
+        ProTKPrintf("Panel drawings: cannot read family table instances\n");
+        if (log != nullptr)
+        {
+            fclose(log);
+        }
+        return 0;
+    }
+
+    context.skipped = collection.auxiliary_skipped;
+    Log(log, "Selectable family instances: available=%zu auxiliary_skipped=%d\n",
+        available_instances.size(), collection.auxiliary_skipped);
+    if (available_instances.empty())
+    {
+        Log(log, "No normal family table instances are available\n");
+        ProTKPrintf("Panel drawings: no normal family instances found\n");
+        if (log != nullptr)
+        {
+            fclose(log);
+        }
+        return 0;
+    }
+
+    std::vector<std::wstring> selected_instances;
+    const InstanceSelectionResult selection_result = SelectInstancesForDrawing(
+        available_instances,
+        &selected_instances,
+        log);
+    if (selection_result == InstanceSelectionResult::Cancelled)
+    {
+        Log(log, "Instance selection cancelled by user\n");
+        ProTKPrintf("Panel drawings: instance selection cancelled\n");
+        if (log != nullptr)
+        {
+            fclose(log);
+        }
+        return 0;
+    }
+    if (selection_result == InstanceSelectionResult::Failed)
+    {
+        Log(log, "Instance selection dialog failed\n");
+        ProTKPrintf("Panel drawings: cannot open instance selection dialog\n");
+        if (log != nullptr)
+        {
+            fclose(log);
+        }
+        return 0;
+    }
+
+    Log(log, "Selected family instances: %zu of %zu\n",
+        selected_instances.size(), available_instances.size());
+    for (const std::wstring& instance_name : selected_instances)
+    {
+        Log(log, "SELECT instance: %S\n", instance_name.c_str());
+
+        ProName name = {};
+        ProFaminstance instance = {};
+        CopyWide(name, instance_name);
+        err = ProFaminstanceInit(name, &family_table, &instance);
+        if (err != PRO_TK_NO_ERROR)
+        {
+            ++context.failed;
+            Log(log, "FAIL initialize selected instance %S, status=%d\n",
+                instance_name.c_str(), err);
+            LogResult(log, instance_name, "CREATE_ERROR", err);
+            continue;
+        }
+
+        ProcessInstance(
+            &instance,
+            PRO_TK_NO_ERROR,
+            reinterpret_cast<ProAppData>(&context));
+    }
+
+    Log(log, "Processing done: selected=%zu queued=%d skipped=%d failed=%d\n",
+        selected_instances.size(), context.queued, context.skipped, context.failed);
     ProTKPrintf("Panel drawings: queued=%d skipped=%d failed=%d\n",
                 context.queued, context.skipped, context.failed);
 

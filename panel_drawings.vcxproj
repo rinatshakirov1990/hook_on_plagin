@@ -78,10 +78,13 @@
   <ItemGroup>
     <None Include="text\resource\panel_drawings.png" />
     <None Include="text\resource\panel_drawings_large.png" />
+    <None Include="text\resource\panel_drawings_instances.res" />
     <None Include="text\russian\resource\panel_drawings.png" />
     <None Include="text\russian\resource\panel_drawings_large.png" />
+    <None Include="text\russian\resource\panel_drawings_instances.res" />
     <None Include="text\usascii\resource\panel_drawings.png" />
     <None Include="text\usascii\resource\panel_drawings_large.png" />
+    <None Include="text\usascii\resource\panel_drawings_instances.res" />
     <None Include="tools\generate_icons.ps1" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
