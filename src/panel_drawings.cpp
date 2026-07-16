@@ -529,11 +529,16 @@ bool OutlinesOverlap(const ProPoint3d left[2], const ProPoint3d right[2])
         left[1][1] > right[0][1] + kOutlineTolerance;
 }
 
+bool InheritsParentScale(ProViewType view_type)
+{
+    return view_type == PRO_VIEW_PROJECTION ||
+        view_type == PRO_VIEW_AUXILIARY;
+}
+
 bool IsProjectionChild(const DrawingViewLayout& layout)
 {
     return layout.view != layout.scale_view &&
-        (layout.view_type == PRO_VIEW_PROJECTION ||
-            layout.view_type == PRO_VIEW_AUXILIARY);
+        InheritsParentScale(layout.view_type);
 }
 
 bool IsGroupedScaleController(
@@ -583,17 +588,36 @@ std::vector<DrawingViewLayout> CaptureDrawingViewLayout(ProDrawing drawing, FILE
             const ProError type_err =
                 ProDrawingViewTypeGet(drawing, layout.view, &layout.view_type);
             ProDrawingViewIdGet(drawing, layout.view, &layout.view_id);
-            for (int depth = 0; depth < 32; ++depth)
+            // Projection and auxiliary views inherit their parent's scale.
+            // Detail views have their own scale even though Creo reports a
+            // parent view for them. Treating a detail's parent as its scale
+            // controller can collapse the whole projection group when only
+            // the detail outline grows after model replacement.
+            if (type_err == PRO_TK_NO_ERROR &&
+                InheritsParentScale(layout.view_type))
             {
-                ProView parent_view = nullptr;
-                const ProError parent_err =
-                    ProDrawingViewParentGet(drawing, layout.scale_view, &parent_view);
-                if (parent_err != PRO_TK_NO_ERROR || parent_view == nullptr ||
-                    parent_view == layout.scale_view)
+                for (int depth = 0; depth < 32; ++depth)
                 {
-                    break;
+                    ProView parent_view = nullptr;
+                    const ProError parent_err =
+                        ProDrawingViewParentGet(
+                            drawing, layout.scale_view, &parent_view);
+                    if (parent_err != PRO_TK_NO_ERROR || parent_view == nullptr ||
+                        parent_view == layout.scale_view)
+                    {
+                        break;
+                    }
+                    layout.scale_view = parent_view;
+
+                    ProViewType parent_type = PRO_VIEW_GENERAL;
+                    if (ProDrawingViewTypeGet(
+                            drawing, parent_view, &parent_type) !=
+                            PRO_TK_NO_ERROR ||
+                        !InheritsParentScale(parent_type))
+                    {
+                        break;
+                    }
                 }
-                layout.scale_view = parent_view;
             }
             ProDrawingViewIdGet(drawing, layout.scale_view, &layout.scale_view_id);
             if (sheet_err != PRO_TK_NO_ERROR || outline_err != PRO_TK_NO_ERROR ||
