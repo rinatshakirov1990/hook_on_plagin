@@ -1,3 +1,6 @@
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
 #include <ProToolkit.h>
 #include <ProArray.h>
 #include <ProDrawing.h>
@@ -18,23 +21,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
 #include <cwctype>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace
 {
-constexpr wchar_t kConfigPath[] =
-    L"C:\\\u0421++\\plagin_creo_8\\hook_on_plagin\\config\\panel_drawings.cfg";
-constexpr wchar_t kLogPath[] =
-    L"C:\\\u0421++\\plagin_creo_8\\hook_on_plagin\\panel_drawings.log";
+std::wstring g_application_path;
 constexpr wchar_t kMessageFile[] = L"panel_drawings.txt";
 constexpr char kCommandIcon[] = "panel_drawings.png";
+constexpr char kLayoutVersion[] = "bounded_zones_v2";
 
 struct TemplateRule
 {
@@ -52,17 +55,6 @@ struct TemplateConfig
     std::vector<TemplateRule> rules;
 };
 
-struct VisitContext
-{
-    TemplateConfig config;
-    ProMdl generic_model = nullptr;
-    ProMdlType generic_type = PRO_MDL_UNUSED;
-    int queued = 0;
-    int skipped = 0;
-    int failed = 0;
-    FILE* log = nullptr;
-};
-
 struct DimensionSearch
 {
     std::wstring symbol;
@@ -78,42 +70,75 @@ struct DrawingViewLayout
     ProView scale_view = nullptr;
     int scale_view_id = 0;
     int sheet = 0;
+    int depth = 0;
+    int parent_id = 0;
     ProPoint3d outline[2] = {};
+    ProPoint3d zone[2] = {};
 };
 
-struct ViewScaleRequest
-{
-    ProView view = nullptr;
-    int view_id = 0;
-    double factor = 1.0;
-};
+using Clock = std::chrono::steady_clock;
 
-struct ViewOutlineMeasurement
-{
-    const DrawingViewLayout* layout = nullptr;
-    ProPoint3d outline[2] = {};
-};
-
-struct PendingDrawingLayout
+struct DrawingJob
 {
     ProDrawing drawing = nullptr;
     std::wstring drawing_name;
+    std::wstring flat_name;
+    ProMdl instance_model = nullptr;
+    ProMdl flat_model = nullptr;
+    bool own_instance = false;
+    bool own_flat = false;
     std::vector<DrawingViewLayout> layouts;
     int window_id = -1;
     int activation_attempts = 0;
+    Clock::time_point started;
 };
 
-std::vector<PendingDrawingLayout> g_pending_layouts;
-size_t g_pending_layout_index = 0;
-bool g_layout_action_pending = false;
+enum class BatchPhase { Create, Layout, ReturnToSource, EraseDrawing, EraseFlat, EraseInstance, Advance };
+
+struct DrawingBatch
+{
+    TemplateConfig config;
+    ProMdl generic_model = nullptr;
+    ProMdlType generic_type = PRO_MDL_UNUSED;
+    std::wstring generic_name;
+    std::wstring working_directory;
+    std::vector<std::wstring> names;
+    size_t index = 0;
+    DrawingJob job;
+    BatchPhase phase = BatchPhase::Create;
+    int source_window = -1;
+    int created = 0;
+    int skipped = 0;
+    int failed = 0;
+    bool callback_pending = false;
+    bool in_callback = false;
+    bool stopping = false;
+    FILE* log = nullptr;
+    Clock::time_point started = Clock::now();
+
+    ~DrawingBatch() { if (log != nullptr) fclose(log); }
+};
+
+std::unique_ptr<DrawingBatch> g_batch;
 
 constexpr double kOutlineTolerance = 0.1;
 constexpr double kViewFitInset = 0.95;
 constexpr double kScaleProbeFactor = 1.10;
 constexpr double kScaleProbeSensitivity = 0.005;
 constexpr double kMaxViewScaleUp = 4.0;
-constexpr double kScaleChangeTolerance = 0.005;
-constexpr double kGroupedViewTargetExpansion = 1.50;
+constexpr double kViewSpacing = 20.0; // Logical screen units; reduced only for tighter template gaps.
+constexpr double kZoneExpansion = 0.25;
+
+class ToolkitArrayGuard
+{
+public:
+    explicit ToolkitArrayGuard(ProArray array) : array_(array) {}
+    ~ToolkitArrayGuard() { if (array_ != nullptr) ProArrayFree(&array_); }
+    ToolkitArrayGuard(const ToolkitArrayGuard&) = delete;
+    ToolkitArrayGuard& operator=(const ToolkitArrayGuard&) = delete;
+private:
+    ProArray array_;
+};
 
 template <size_t N>
 void CopyWide(wchar_t (&target)[N], const std::wstring& source)
@@ -171,7 +196,8 @@ void LogResult(
 FILE* OpenLog()
 {
     FILE* file = nullptr;
-    _wfopen_s(&file, kLogPath, L"a");
+    if (!g_application_path.empty())
+        _wfopen_s(&file, (g_application_path + L"\\panel_drawings.log").c_str(), L"a");
     return file;
 }
 
@@ -183,9 +209,10 @@ bool LoadConfig(TemplateConfig* config, FILE* log)
     }
 
     FILE* file = nullptr;
-    if (_wfopen_s(&file, kConfigPath, L"r, ccs=UTF-8") != 0 || file == nullptr)
+    const std::wstring config_path = g_application_path + L"\\config\\panel_drawings.cfg";
+    if (_wfopen_s(&file, config_path.c_str(), L"r, ccs=UTF-8") != 0 || file == nullptr)
     {
-        Log(log, "Cannot open config file: %S\n", kConfigPath);
+        Log(log, "Cannot open config file: %S\n", config_path.c_str());
         return false;
     }
 
@@ -250,6 +277,22 @@ bool LoadConfig(TemplateConfig* config, FILE* log)
 
     fclose(file);
 
+    const auto valid_template = [](const std::wstring& name) {
+        return !name.empty() && name.size() < PRO_NAME_SIZE &&
+            name.find_first_of(L"./\\:*?\"<>|") == std::wstring::npos;
+    };
+    if ((!config->default_template.empty() && !valid_template(config->default_template)) ||
+        config->parameter_name.size() >= PRO_NAME_SIZE ||
+        config->dimension_symbol.size() >= PRO_NAME_SIZE ||
+        std::any_of(config->rules.begin(), config->rules.end(),
+            [&valid_template](const TemplateRule& rule) {
+                return !std::isfinite(rule.from) || !std::isfinite(rule.to) ||
+                    rule.from >= rule.to || !valid_template(rule.drawing_template);
+            }))
+    {
+        Log(log, "Invalid template name, parameter name, or numeric interval in config\n");
+        return false;
+    }
     const bool has_default_template = !config->default_template.empty();
     const bool has_template_rules =
         !config->parameter_name.empty() && !config->rules.empty();
@@ -309,7 +352,7 @@ bool LengthFromName(const std::wstring& name, double* value)
 
     wchar_t* end = nullptr;
     const double parsed = wcstod(name.c_str() + pos + 1, &end);
-    if (end == name.c_str() + pos + 1)
+    if (end == name.c_str() + pos + 1 || *end != L'\0' || !std::isfinite(parsed))
     {
         return false;
     }
@@ -463,7 +506,8 @@ void LogDrawingCreateErrors(FILE* log, ProDrawing drawing, ProDwgcreateErrs erro
         }
 
         ProName object_name = {};
-        if (ProDwgcreateErrObjNameGet(drawing, errors, i, object_name) == PRO_TK_NO_ERROR)
+        if (drawing != nullptr &&
+            ProDwgcreateErrObjNameGet(drawing, errors, i, object_name) == PRO_TK_NO_ERROR)
         {
             Log(log, "  invalid object[%d]=%S\n", i, object_name);
         }
@@ -485,6 +529,17 @@ double OutlineCenter(const ProPoint3d outline[2], int coordinate)
     return (outline[0][coordinate] + outline[1][coordinate]) / 2.0;
 }
 
+ProError GetViewOutline(ProDrawing drawing, ProView view, ProPoint3d outline[2])
+{
+    const ProError err = ProDrawingViewOutlineGet(drawing, view, outline);
+    if (err != PRO_TK_NO_ERROR) return err;
+    for (int corner = 0; corner < 2; ++corner)
+        for (int axis = 0; axis < 2; ++axis)
+            if (!std::isfinite(outline[corner][axis])) return PRO_TK_GENERAL_ERROR;
+    return OutlineWidth(outline) > kOutlineTolerance && OutlineHeight(outline) > kOutlineTolerance ?
+        PRO_TK_NO_ERROR : PRO_TK_GENERAL_ERROR;
+}
+
 bool OutlinesOverlap(const ProPoint3d left[2], const ProPoint3d right[2])
 {
     return left[0][0] < right[1][0] - kOutlineTolerance &&
@@ -500,31 +555,12 @@ bool IsProjectionChild(const DrawingViewLayout& layout)
             layout.view_type == PRO_VIEW_AUXILIARY);
 }
 
-bool IsGroupedScaleController(
-    const std::vector<DrawingViewLayout>& layouts,
-    int sheet,
-    ProView scale_view)
-{
-    int count = 0;
-    for (const DrawingViewLayout& layout : layouts)
-    {
-        if (layout.sheet == sheet && layout.scale_view == scale_view)
-        {
-            ++count;
-            if (count > 1)
-            {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 std::vector<DrawingViewLayout> CaptureDrawingViewLayout(ProDrawing drawing, FILE* log)
 {
     std::vector<DrawingViewLayout> layouts;
     ProView* views = nullptr;
     ProError err = ProDrawingViewsCollect(drawing, &views);
+    ToolkitArrayGuard views_guard(reinterpret_cast<ProArray>(views));
     if (err != PRO_TK_NO_ERROR || views == nullptr)
     {
         Log(log, "  WARN collect views before model replacement, status=%d\n", err);
@@ -543,30 +579,39 @@ std::vector<DrawingViewLayout> CaptureDrawingViewLayout(ProDrawing drawing, FILE
             layout.scale_view = layout.view;
 
             const ProError sheet_err = ProDrawingViewSheetGet(drawing, layout.view, &layout.sheet);
-            const ProError outline_err = ProDrawingViewOutlineGet(drawing, layout.view, layout.outline);
+            const ProError outline_err = GetViewOutline(drawing, layout.view, layout.outline);
             const ProError type_err =
                 ProDrawingViewTypeGet(drawing, layout.view, &layout.view_type);
-            ProDrawingViewIdGet(drawing, layout.view, &layout.view_id);
+            const ProError id_err = ProDrawingViewIdGet(drawing, layout.view, &layout.view_id);
+            ProError hierarchy_err = PRO_TK_NO_ERROR;
             for (int depth = 0; depth < 32; ++depth)
             {
                 ProView parent_view = nullptr;
                 const ProError parent_err =
                     ProDrawingViewParentGet(drawing, layout.scale_view, &parent_view);
+                if (parent_err == PRO_TK_E_NOT_FOUND) break;
                 if (parent_err != PRO_TK_NO_ERROR || parent_view == nullptr ||
-                    parent_view == layout.scale_view)
+                    parent_view == layout.scale_view || depth == 31)
                 {
+                    hierarchy_err = PRO_TK_GENERAL_ERROR;
                     break;
                 }
                 layout.scale_view = parent_view;
+                ++layout.depth;
+                if (depth == 0 && ProDrawingViewIdGet(drawing, parent_view, &layout.parent_id) != PRO_TK_NO_ERROR)
+                    hierarchy_err = PRO_TK_GENERAL_ERROR;
             }
-            ProDrawingViewIdGet(drawing, layout.scale_view, &layout.scale_view_id);
+            const ProError scale_id_err = ProDrawingViewIdGet(drawing, layout.scale_view, &layout.scale_view_id);
             if (sheet_err != PRO_TK_NO_ERROR || outline_err != PRO_TK_NO_ERROR ||
+                type_err != PRO_TK_NO_ERROR || id_err != PRO_TK_NO_ERROR || scale_id_err != PRO_TK_NO_ERROR ||
+                hierarchy_err != PRO_TK_NO_ERROR ||
                 OutlineWidth(layout.outline) <= kOutlineTolerance ||
                 OutlineHeight(layout.outline) <= kOutlineTolerance)
             {
                 Log(log, "  WARN skip view layout[%d], id=%d sheet_status=%d outline_status=%d\n",
                     i, layout.view_id, sheet_err, outline_err);
-                continue;
+                layouts.clear();
+                return layouts;
             }
 
             Log(log,
@@ -588,768 +633,296 @@ std::vector<DrawingViewLayout> CaptureDrawingViewLayout(ProDrawing drawing, FILE
         Log(log, "  WARN get drawing views count, status=%d\n", err);
     }
 
-    ProArray array = reinterpret_cast<ProArray>(views);
-    ProArrayFree(&array);
     return layouts;
 }
 
-bool RegenerateDrawingSheets(ProDrawing drawing, FILE* log)
+bool RegenerateSheet(ProDrawing drawing, int sheet, FILE* log)
 {
-    int sheet_count = 0;
-    const ProError count_err = ProDrawingSheetsCount(drawing, &sheet_count);
-    if (count_err != PRO_TK_NO_ERROR)
-    {
-        Log(log, "  WARN drawing sheets count status=%d\n", count_err);
-        return false;
-    }
-
-    bool success = true;
-    for (int sheet = 1; sheet <= sheet_count; ++sheet)
-    {
-        const ProError regen_err = ProDwgSheetRegenerate(drawing, sheet);
-        Log(log, "  regenerate sheet %d status=%d\n", sheet, regen_err);
-        success = success && regen_err == PRO_TK_NO_ERROR;
-    }
-    return success;
+    const auto start = Clock::now();
+    const ProError err = ProDwgSheetRegenerate(drawing, sheet);
+    Log(log, "REGEN sheet=%d status=%d seconds=%.3f\n", sheet, err,
+        std::chrono::duration<double>(Clock::now() - start).count());
+    return err == PRO_TK_NO_ERROR;
 }
 
-int EnlargeDrawingViewsToTargets(
-    ProDrawing drawing,
-    const std::vector<DrawingViewLayout>& layouts,
-    int sheet,
-    FILE* log)
+bool BuildViewZones(std::vector<DrawingViewLayout>* layouts, FILE* log)
 {
-    std::vector<ViewScaleRequest> controllers;
+    // Reserve a bounded neighbourhood of each template view inside the original
+    // drawing footprint. Do not treat all blank space (which can contain notes)
+    // as available. Every pair then contributes one separating boundary.
+    for (DrawingViewLayout& layout : *layouts)
+    {
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            layout.zone[0][axis] = layout.outline[0][axis];
+            layout.zone[1][axis] = layout.outline[1][axis];
+            for (const DrawingViewLayout& other : *layouts)
+            {
+                if (other.sheet != layout.sheet) continue;
+                layout.zone[0][axis] = std::min(layout.zone[0][axis], other.outline[0][axis]);
+                layout.zone[1][axis] = std::max(layout.zone[1][axis], other.outline[1][axis]);
+            }
+            const double allowance = std::max(OutlineWidth(layout.outline), OutlineHeight(layout.outline)) * kZoneExpansion;
+            layout.zone[0][axis] = std::max(layout.zone[0][axis], layout.outline[0][axis] - allowance);
+            layout.zone[1][axis] = std::min(layout.zone[1][axis], layout.outline[1][axis] + allowance);
+        }
+    }
+    for (size_t i = 0; i < layouts->size(); ++i)
+        for (size_t j = i + 1; j < layouts->size(); ++j)
+        {
+            DrawingViewLayout& a = (*layouts)[i];
+            DrawingViewLayout& b = (*layouts)[j];
+            if (a.sheet != b.sheet) continue;
+            const bool separate_x = a.outline[1][0] <= b.outline[0][0] || b.outline[1][0] <= a.outline[0][0];
+            const bool separate_y = a.outline[1][1] <= b.outline[0][1] || b.outline[1][1] <= a.outline[0][1];
+            if (!separate_x && !separate_y)
+            {
+                Log(log, "FAIL overlapping template views sheet=%d ids=%d,%d\n", a.sheet, a.view_id, b.view_id);
+                return false;
+            }
+            const double dx = std::abs(OutlineCenter(a.outline, 0) - OutlineCenter(b.outline, 0)) /
+                (OutlineWidth(a.outline) + OutlineWidth(b.outline));
+            const double dy = std::abs(OutlineCenter(a.outline, 1) - OutlineCenter(b.outline, 1)) /
+                (OutlineHeight(a.outline) + OutlineHeight(b.outline));
+            const int axis = separate_x && (!separate_y || dx >= dy * 0.9) ? 0 : 1;
+            DrawingViewLayout& low = a.outline[1][axis] <= b.outline[0][axis] ? a : b;
+            DrawingViewLayout& high = &low == &a ? b : a;
+            const double gap = high.outline[0][axis] - low.outline[1][axis];
+            const double split = (low.outline[1][axis] + high.outline[0][axis]) / 2.0;
+            const double half_spacing = std::min(kViewSpacing, gap) / 2.0;
+            low.zone[1][axis] = std::min(low.zone[1][axis], split - half_spacing);
+            high.zone[0][axis] = std::max(high.zone[0][axis], split + half_spacing);
+        }
+    for (const DrawingViewLayout& layout : *layouts)
+    {
+        if (OutlineWidth(layout.zone) <= kOutlineTolerance || OutlineHeight(layout.zone) <= kOutlineTolerance)
+            return false;
+        Log(log, "  view zone id=%d sheet=%d box=(%.3f,%.3f)-(%.3f,%.3f)\n",
+            layout.view_id, layout.sheet, layout.zone[0][0], layout.zone[0][1], layout.zone[1][0], layout.zone[1][1]);
+    }
+    return true;
+}
+
+double ReadableScaleAtMost(double limit)
+{
+    if (!std::isfinite(limit) || limit <= 0.0) return 0.0;
+    const double decade = std::pow(10.0, std::floor(std::log10(limit)));
+    double result = decade;
+    for (double multiplier : {1.0, 2.0, 2.5, 4.0, 5.0})
+        if (multiplier * decade <= limit * (1.0 + 1e-10)) result = multiplier * decade;
+    return result;
+}
+
+bool FitDrawingViewScales(ProDrawing drawing, const std::vector<DrawingViewLayout>& layouts, int sheet, FILE* log)
+{
+    struct Measurement
+    {
+        const DrawingViewLayout* layout = nullptr;
+        ProPoint3d baseline[2] = {};
+        bool responsive[2] = {};
+    };
+    struct Controller
+    {
+        ProView view = nullptr;
+        int id = 0;
+        double original = 0.0;
+        double chosen = 0.0;
+        std::vector<Measurement> measurements;
+    };
+    std::vector<Controller> controllers;
     for (const DrawingViewLayout& layout : layouts)
     {
-        if (layout.sheet != sheet)
+        if (layout.sheet != sheet) continue;
+        auto controller = std::find_if(controllers.begin(), controllers.end(),
+            [&layout](const Controller& item) { return item.view == layout.scale_view; });
+        if (controller == controllers.end())
         {
-            continue;
+            Controller item;
+            item.view = layout.scale_view;
+            item.id = layout.scale_view_id;
+            if (ProDrawingViewScaleGet(drawing, item.view, &item.original) != PRO_TK_NO_ERROR ||
+                !std::isfinite(item.original) || item.original <= 0.0) return false;
+            item.chosen = item.original;
+            controllers.push_back(std::move(item));
+            controller = controllers.end() - 1;
         }
-
-        const auto existing = std::find_if(
-            controllers.begin(),
-            controllers.end(),
-            [&layout](const ViewScaleRequest& request) {
-                return request.view == layout.scale_view;
-            });
-        if (existing == controllers.end())
-        {
-            ViewScaleRequest request;
-            request.view = layout.scale_view;
-            request.view_id = layout.scale_view_id;
-            controllers.push_back(request);
-        }
+        Measurement measurement;
+        measurement.layout = &layout;
+        if (GetViewOutline(drawing, layout.view, measurement.baseline) != PRO_TK_NO_ERROR) return false;
+        controller->measurements.push_back(measurement);
     }
+    if (controllers.empty()) return true;
 
-    int failures = 0;
-    for (const ViewScaleRequest& controller : controllers)
+    // Probe all root views in one regeneration. Fixed-scale detail views may not
+    // respond to their parent; do not let those views force repeated parent shrinkage.
+    bool probes_ok = true;
+    for (const Controller& controller : controllers)
+        if (ProDrawingViewScaleSet(drawing, controller.view, controller.original * kScaleProbeFactor) != PRO_TK_NO_ERROR)
+            probes_ok = false;
+    if (!probes_ok || !RegenerateSheet(drawing, sheet, log))
     {
-        double current_scale = 0.0;
-        const ProError scale_err =
-            ProDrawingViewScaleGet(drawing, controller.view, &current_scale);
-        if (scale_err != PRO_TK_NO_ERROR || current_scale <= 0.0)
-        {
-            ++failures;
-            Log(log, "  WARN view layout enlarge scale id=%d status=%d\n",
-                controller.view_id, scale_err);
-            continue;
-        }
-
-        std::vector<ViewOutlineMeasurement> measurements;
-        for (const DrawingViewLayout& layout : layouts)
-        {
-            if (layout.sheet != sheet || layout.scale_view != controller.view)
-            {
-                continue;
-            }
-
-            ViewOutlineMeasurement measurement;
-            measurement.layout = &layout;
-            const ProError outline_err =
-                ProDrawingViewOutlineGet(drawing, layout.view, measurement.outline);
-            if (outline_err != PRO_TK_NO_ERROR)
-            {
-                ++failures;
-                Log(log, "  WARN view layout enlarge baseline id=%d status=%d\n",
-                    layout.view_id, outline_err);
-                continue;
-            }
-            measurements.push_back(measurement);
-        }
-        if (measurements.empty())
-        {
-            continue;
-        }
-        const bool grouped_controller = measurements.size() > 1;
-
-        const double probe_scale = current_scale * kScaleProbeFactor;
-        const ProError probe_err =
-            ProDrawingViewScaleSet(drawing, controller.view, probe_scale);
-        if (probe_err != PRO_TK_NO_ERROR)
-        {
-            ++failures;
-            Log(log, "  WARN view layout enlarge probe id=%d old=%.6f probe=%.6f status=%d\n",
-                controller.view_id, current_scale, probe_scale, probe_err);
-            continue;
-        }
-        ProDwgSheetRegenerate(drawing, sheet);
-
-        bool responds_to_scale = false;
-        double maximum_scale = current_scale * kMaxViewScaleUp;
-        for (const ViewOutlineMeasurement& measurement : measurements)
-        {
-            ProPoint3d probe_outline[2] = {};
-            const ProError outline_err =
-                ProDrawingViewOutlineGet(drawing, measurement.layout->view, probe_outline);
-            if (outline_err != PRO_TK_NO_ERROR)
-            {
-                ++failures;
-                Log(log, "  WARN view layout enlarge probe measure id=%d status=%d\n",
-                    measurement.layout->view_id, outline_err);
-                continue;
-            }
-
-            const double baseline_extents[2] = {
-                OutlineWidth(measurement.outline),
-                OutlineHeight(measurement.outline)};
-            const double probe_extents[2] = {
-                OutlineWidth(probe_outline),
-                OutlineHeight(probe_outline)};
-            const double target_extents[2] = {
-                OutlineWidth(measurement.layout->outline),
-                OutlineHeight(measurement.layout->outline)};
-            const int dominant_coordinate =
-                target_extents[0] >= target_extents[1] ? 0 : 1;
-
-            for (int coordinate = 0; coordinate < 2; ++coordinate)
-            {
-                if (grouped_controller && coordinate != dominant_coordinate)
-                {
-                    continue;
-                }
-
-                const double extent_change =
-                    probe_extents[coordinate] - baseline_extents[coordinate];
-                const double sensitivity = std::max(
-                    kOutlineTolerance,
-                    baseline_extents[coordinate] * kScaleProbeSensitivity);
-                if (extent_change <= sensitivity)
-                {
-                    continue;
-                }
-
-                responds_to_scale = true;
-                const double target_extent = target_extents[coordinate] *
-                    (grouped_controller ? kGroupedViewTargetExpansion : 1.0);
-                const double available_growth =
-                    target_extent - baseline_extents[coordinate];
-                const double scale_limit = current_scale +
-                    available_growth * (probe_scale - current_scale) / extent_change;
-                maximum_scale = std::min(maximum_scale, scale_limit);
-            }
-        }
-
-        double new_scale = current_scale;
-        if (responds_to_scale &&
-            maximum_scale > current_scale * (1.0 + kScaleChangeTolerance))
-        {
-            const double limited_scale = std::min(
-                maximum_scale,
-                current_scale * kMaxViewScaleUp);
-            new_scale = current_scale +
-                (limited_scale - current_scale) * kViewFitInset;
-        }
-
-        const ProError set_err =
-            ProDrawingViewScaleSet(drawing, controller.view, new_scale);
-        Log(log,
-            "  view layout enlarge controller=%d grouped=%d old=%.6f probe=%.6f limit=%.6f new=%.6f responsive=%d status=%d\n",
-            controller.view_id,
-            grouped_controller ? 1 : 0,
-            current_scale,
-            probe_scale,
-            maximum_scale,
-            new_scale,
-            responds_to_scale ? 1 : 0,
-            set_err);
-        if (set_err != PRO_TK_NO_ERROR)
-        {
-            ++failures;
-            continue;
-        }
-        ProDwgSheetRegenerate(drawing, sheet);
-
-        double correction = 1.0;
-        for (const ViewOutlineMeasurement& measurement : measurements)
-        {
-            ProPoint3d enlarged_outline[2] = {};
-            const ProError outline_err =
-                ProDrawingViewOutlineGet(drawing, measurement.layout->view, enlarged_outline);
-            if (outline_err != PRO_TK_NO_ERROR)
-            {
-                ++failures;
-                continue;
-            }
-
-            const double target_extents[2] = {
-                OutlineWidth(measurement.layout->outline),
-                OutlineHeight(measurement.layout->outline)};
-            const double enlarged_extents[2] = {
-                OutlineWidth(enlarged_outline),
-                OutlineHeight(enlarged_outline)};
-            const int dominant_coordinate =
-                target_extents[0] >= target_extents[1] ? 0 : 1;
-            for (int coordinate = 0; coordinate < 2; ++coordinate)
-            {
-                if (grouped_controller && coordinate != dominant_coordinate)
-                {
-                    continue;
-                }
-
-                const double target_extent = target_extents[coordinate] *
-                    (grouped_controller ? kGroupedViewTargetExpansion : 1.0);
-                if (enlarged_extents[coordinate] >
-                    target_extent + kOutlineTolerance)
-                {
-                    correction = std::min(
-                        correction,
-                        target_extent / enlarged_extents[coordinate]);
-                }
-            }
-        }
-
-        if (correction < 1.0)
-        {
-            const double corrected_scale = new_scale * correction * kViewFitInset;
-            const ProError correction_err =
-                ProDrawingViewScaleSet(drawing, controller.view, corrected_scale);
-            Log(log,
-                "  view layout enlarge correction controller=%d old=%.6f new=%.6f factor=%.6f status=%d\n",
-                controller.view_id,
-                new_scale,
-                corrected_scale,
-                correction,
-                correction_err);
-            if (correction_err != PRO_TK_NO_ERROR)
-            {
-                ++failures;
-            }
-            else
-            {
-                ProDwgSheetRegenerate(drawing, sheet);
-            }
-        }
-    }
-    return failures;
-}
-
-bool RestoreDrawingViewLayout(
-    ProDrawing drawing,
-    const std::vector<DrawingViewLayout>& layouts,
-    FILE* log)
-{
-    if (layouts.empty())
-    {
-        Log(log, "  WARN no drawing view layout was captured\n");
+        for (const Controller& controller : controllers)
+            ProDrawingViewScaleSet(drawing, controller.view, controller.original);
         return false;
     }
-
-    int original_sheet = 0;
-    ProDrawingCurrentSheetGet(drawing, &original_sheet);
-    ProMdlDisplay(reinterpret_cast<ProMdl>(drawing));
-
-    std::vector<int> sheets;
-    for (const DrawingViewLayout& layout : layouts)
+    bool measured = true;
+    for (Controller& controller : controllers)
     {
-        if (std::find(sheets.begin(), sheets.end(), layout.sheet) == sheets.end())
+        double maximum = controller.original * kMaxViewScaleUp;
+        bool responsive = false;
+        for (Measurement& measurement : controller.measurements)
         {
-            sheets.push_back(layout.sheet);
-        }
-    }
-
-    int scale_failures = 0;
-    int move_failures = 0;
-    int verification_failures = 0;
-
-    for (int sheet : sheets)
-    {
-        const ProError sheet_err = ProDrawingCurrentSheetSet(drawing, sheet);
-        Log(log, "  layout select sheet %d status=%d\n", sheet, sheet_err);
-        if (sheet_err != PRO_TK_NO_ERROR)
-        {
-            ++verification_failures;
-            continue;
-        }
-
-        ProDwgSheetRegenerate(drawing, sheet);
-
-        for (int pass = 0; pass < 3; ++pass)
-        {
-            std::vector<ViewScaleRequest> scale_requests;
-            for (const DrawingViewLayout& layout : layouts)
+            ProPoint3d probe[2] = {};
+            if (GetViewOutline(drawing, measurement.layout->view, probe) != PRO_TK_NO_ERROR)
             {
-                if (layout.sheet != sheet)
-                {
-                    continue;
-                }
-
-                ProPoint3d current_outline[2] = {};
-                const ProError outline_err =
-                    ProDrawingViewOutlineGet(drawing, layout.view, current_outline);
-                if (outline_err != PRO_TK_NO_ERROR)
-                {
-                    ++scale_failures;
-                    Log(log, "  WARN view layout measure id=%d outline_status=%d\n",
-                        layout.view_id, outline_err);
-                    continue;
-                }
-
-                const double target_width = OutlineWidth(layout.outline);
-                const double target_height = OutlineHeight(layout.outline);
-                const double current_width = OutlineWidth(current_outline);
-                const double current_height = OutlineHeight(current_outline);
-                double factor = 1.0;
-                if (current_width > target_width + kOutlineTolerance)
-                {
-                    factor = std::min(factor, target_width / current_width);
-                }
-                if (current_height > target_height + kOutlineTolerance)
-                {
-                    factor = std::min(factor, target_height / current_height);
-                }
-
-                if (factor >= 1.0)
-                {
-                    continue;
-                }
-
-                const auto existing = std::find_if(
-                    scale_requests.begin(),
-                    scale_requests.end(),
-                    [&layout](const ViewScaleRequest& request) {
-                        return request.view == layout.scale_view;
-                    });
-                if (existing == scale_requests.end())
-                {
-                    ViewScaleRequest request;
-                    request.view = layout.scale_view;
-                    request.view_id = layout.scale_view_id;
-                    request.factor = factor;
-                    scale_requests.push_back(request);
-                }
-                else
-                {
-                    existing->factor = std::min(existing->factor, factor);
-                }
-            }
-
-            bool scale_changed = false;
-            for (const ViewScaleRequest& request : scale_requests)
-            {
-                double current_scale = 0.0;
-                const ProError scale_err =
-                    ProDrawingViewScaleGet(drawing, request.view, &current_scale);
-                if (scale_err != PRO_TK_NO_ERROR || current_scale <= 0.0)
-                {
-                    ++scale_failures;
-                    Log(log, "  WARN view layout controller scale id=%d status=%d\n",
-                        request.view_id, scale_err);
-                    continue;
-                }
-
-                const double new_scale = current_scale * request.factor * kViewFitInset;
-                const ProError set_err =
-                    ProDrawingViewScaleSet(drawing, request.view, new_scale);
-                Log(log,
-                    "  view layout scale controller=%d pass=%d old=%.6f new=%.6f factor=%.6f status=%d\n",
-                    request.view_id,
-                    pass + 1,
-                    current_scale,
-                    new_scale,
-                    request.factor,
-                    set_err);
-                if (set_err == PRO_TK_NO_ERROR)
-                {
-                    scale_changed = true;
-                }
-                else
-                {
-                    ++scale_failures;
-                }
-            }
-
-            if (!scale_changed)
-            {
-                break;
-            }
-            ProDwgSheetRegenerate(drawing, sheet);
-        }
-
-        scale_failures +=
-            EnlargeDrawingViewsToTargets(drawing, layouts, sheet, log);
-
-        for (int pass = 0; pass < 2; ++pass)
-        {
-            bool view_moved = false;
-            for (const DrawingViewLayout& layout : layouts)
-            {
-                if (layout.sheet != sheet)
-                {
-                    continue;
-                }
-
-                const bool grouped_controller = IsGroupedScaleController(
-                    layouts, sheet, layout.scale_view);
-
-                ProPoint3d current_outline[2] = {};
-                const ProError outline_err =
-                    ProDrawingViewOutlineGet(drawing, layout.view, current_outline);
-                if (outline_err != PRO_TK_NO_ERROR)
-                {
-                    ++move_failures;
-                    continue;
-                }
-
-                ProVector move = {};
-                if (grouped_controller && layout.view == layout.scale_view)
-                {
-                    move[0] = layout.outline[0][0] - current_outline[0][0];
-                    move[1] = OutlineCenter(layout.outline, 1) -
-                        OutlineCenter(current_outline, 1);
-                }
-                else if (grouped_controller && IsProjectionChild(layout))
-                {
-                    const DrawingViewLayout* root_layout = nullptr;
-                    for (const DrawingViewLayout& candidate : layouts)
-                    {
-                        if (candidate.sheet == sheet &&
-                            candidate.view == layout.scale_view)
-                        {
-                            root_layout = &candidate;
-                            break;
-                        }
-                    }
-
-                    const bool vertically_aligned = root_layout != nullptr &&
-                        std::abs(OutlineCenter(layout.outline, 0) -
-                            OutlineCenter(root_layout->outline, 0)) <=
-                            kOutlineTolerance;
-                    if (vertically_aligned)
-                    {
-                        ProPoint3d root_outline[2] = {};
-                        const ProError root_outline_err =
-                            ProDrawingViewOutlineGet(
-                                drawing, root_layout->view, root_outline);
-                        if (root_outline_err == PRO_TK_NO_ERROR)
-                        {
-                            move[0] = OutlineCenter(root_outline, 0) -
-                                OutlineCenter(current_outline, 0);
-                        }
-                    }
-                    else
-                    {
-                        const DrawingViewLayout* reference_layout = nullptr;
-                        double reference_right = -1.0e30;
-                        for (const DrawingViewLayout& candidate : layouts)
-                        {
-                            if (candidate.sheet != sheet ||
-                                candidate.scale_view != layout.scale_view ||
-                                candidate.view == layout.view ||
-                                std::abs(OutlineCenter(candidate.outline, 1) -
-                                    OutlineCenter(layout.outline, 1)) >
-                                    kOutlineTolerance ||
-                                candidate.outline[1][0] >
-                                    layout.outline[0][0] + kOutlineTolerance)
-                            {
-                                continue;
-                            }
-                            if (candidate.outline[1][0] > reference_right)
-                            {
-                                reference_layout = &candidate;
-                                reference_right = candidate.outline[1][0];
-                            }
-                        }
-
-                        if (reference_layout != nullptr)
-                        {
-                            ProPoint3d reference_outline[2] = {};
-                            const ProError reference_err =
-                                ProDrawingViewOutlineGet(
-                                    drawing,
-                                    reference_layout->view,
-                                    reference_outline);
-                            if (reference_err == PRO_TK_NO_ERROR)
-                            {
-                                const double original_gap =
-                                    layout.outline[0][0] -
-                                    reference_layout->outline[1][0];
-                                move[0] = reference_outline[1][0] +
-                                    original_gap - current_outline[0][0];
-                            }
-                        }
-                    }
-                    move[1] = OutlineCenter(layout.outline, 1) -
-                        OutlineCenter(current_outline, 1);
-                }
-                else
-                {
-                    move[0] = OutlineCenter(layout.outline, 0) -
-                        OutlineCenter(current_outline, 0);
-                    move[1] = OutlineCenter(layout.outline, 1) -
-                        OutlineCenter(current_outline, 1);
-                }
-                if (std::abs(move[0]) <= kOutlineTolerance &&
-                    std::abs(move[1]) <= kOutlineTolerance)
-                {
-                    continue;
-                }
-
-                const ProError move_err = ProDrawingViewMove(drawing, layout.view, move);
-                Log(log,
-                    "  view layout move id=%d pass=%d vector=(%.3f,%.3f) status=%d\n",
-                    layout.view_id, pass + 1, move[0], move[1], move_err);
-                if (move_err == PRO_TK_NO_ERROR)
-                {
-                    view_moved = true;
-                }
-                else
-                {
-                    ++move_failures;
-                }
-            }
-
-            if (!view_moved)
-            {
-                break;
-            }
-            ProDwgSheetRegenerate(drawing, sheet);
-        }
-
-        ProDwgSheetRegenerate(drawing, sheet);
-        std::vector<DrawingViewLayout> final_layouts;
-        for (const DrawingViewLayout& layout : layouts)
-        {
-            if (layout.sheet != sheet)
-            {
+                measured = false;
                 continue;
             }
-
-            DrawingViewLayout final_layout = layout;
-            const ProError outline_err =
-                ProDrawingViewOutlineGet(drawing, layout.view, final_layout.outline);
-            const bool grouped_controller = IsGroupedScaleController(
-                layouts, sheet, layout.scale_view);
-            const bool keep_group_position = grouped_controller &&
-                (layout.view == layout.scale_view || IsProjectionChild(layout));
-            bool fits = false;
-            if (outline_err == PRO_TK_NO_ERROR && keep_group_position)
+            for (int axis = 0; axis < 2; ++axis)
             {
-                const double target_extents[2] = {
-                    OutlineWidth(layout.outline),
-                    OutlineHeight(layout.outline)};
-                const double final_extents[2] = {
-                    OutlineWidth(final_layout.outline),
-                    OutlineHeight(final_layout.outline)};
-                const int dominant_coordinate =
-                    target_extents[0] >= target_extents[1] ? 0 : 1;
-                fits = final_extents[dominant_coordinate] <=
-                    target_extents[dominant_coordinate] *
-                        kGroupedViewTargetExpansion + kOutlineTolerance;
-            }
-            else if (outline_err == PRO_TK_NO_ERROR)
-            {
-                fits =
-                    final_layout.outline[0][0] >=
-                        layout.outline[0][0] - kOutlineTolerance &&
-                    final_layout.outline[0][1] >=
-                        layout.outline[0][1] - kOutlineTolerance &&
-                    final_layout.outline[1][0] <=
-                        layout.outline[1][0] + kOutlineTolerance &&
-                    final_layout.outline[1][1] <=
-                        layout.outline[1][1] + kOutlineTolerance;
-            }
-            Log(log,
-                "  view layout result id=%d fits=%d outline=(%.3f,%.3f)-(%.3f,%.3f)\n",
-                layout.view_id,
-                fits ? 1 : 0,
-                final_layout.outline[0][0],
-                final_layout.outline[0][1],
-                final_layout.outline[1][0],
-                final_layout.outline[1][1]);
-            if (!fits)
-            {
-                ++verification_failures;
-            }
-            if (outline_err == PRO_TK_NO_ERROR)
-            {
-                final_layouts.push_back(final_layout);
+                const double baseline = measurement.baseline[1][axis] - measurement.baseline[0][axis];
+                const double change = probe[1][axis] - probe[0][axis] - baseline;
+                const double available = measurement.layout->zone[1][axis] - measurement.layout->zone[0][axis];
+                measurement.responsive[axis] = change > std::max(kOutlineTolerance, baseline * kScaleProbeSensitivity);
+                if (!measurement.responsive[axis])
+                {
+                    if (baseline > available + kOutlineTolerance) measured = false;
+                    continue;
+                }
+                responsive = true;
+                // Both width AND height constrain every projection group.
+                const double limit = controller.original + (available * kViewFitInset - baseline) *
+                    controller.original * (kScaleProbeFactor - 1.0) / change;
+                maximum = std::min(maximum, limit);
             }
         }
+        if (responsive) controller.chosen = ReadableScaleAtMost(maximum);
+        if (!std::isfinite(controller.chosen) || controller.chosen <= 0.0) measured = false;
+    }
+    bool applied = true;
+    for (const Controller& controller : controllers)
+    {
+        const double scale = measured ? controller.chosen : controller.original;
+        if (ProDrawingViewScaleSet(drawing, controller.view, scale) != PRO_TK_NO_ERROR) applied = false;
+        Log(log, "  fit scale controller=%d old=%.6f new=%.6f\n", controller.id, controller.original, scale);
+    }
+    if (!measured || !applied || !RegenerateSheet(drawing, sheet, log)) return false;
 
-        for (size_t i = 0; i < final_layouts.size(); ++i)
+    // Bounded correction for outlines whose response is not perfectly linear.
+    for (int pass = 0; pass < 3; ++pass)
+    {
+        bool corrected = false;
+        for (Controller& controller : controllers)
         {
-            for (size_t j = i + 1; j < final_layouts.size(); ++j)
+            double factor = 1.0;
+            for (const Measurement& measurement : controller.measurements)
             {
-                if (OutlinesOverlap(final_layouts[i].outline, final_layouts[j].outline))
+                ProPoint3d current[2] = {};
+                if (GetViewOutline(drawing, measurement.layout->view, current) != PRO_TK_NO_ERROR) return false;
+                for (int axis = 0; axis < 2; ++axis)
                 {
-                    ++verification_failures;
-                    Log(log, "  WARN view layout overlap sheet=%d ids=%d,%d\n",
-                        sheet, final_layouts[i].view_id, final_layouts[j].view_id);
+                    const double extent = current[1][axis] - current[0][axis];
+                    const double available = measurement.layout->zone[1][axis] - measurement.layout->zone[0][axis];
+                    if (extent <= available + kOutlineTolerance) continue;
+                    if (!measurement.responsive[axis]) return false;
+                    factor = std::min(factor, available * kViewFitInset / extent);
                 }
             }
-        }
-    }
-
-    if (original_sheet > 0)
-    {
-        ProDrawingCurrentSheetSet(drawing, original_sheet);
-    }
-
-    Log(log, "  view layout summary: views=%zu scale_failures=%d move_failures=%d verify_failures=%d\n",
-        layouts.size(), scale_failures, move_failures, verification_failures);
-    return scale_failures == 0 && move_failures == 0 && verification_failures == 0;
-}
-
-void DeferredDrawingLayoutAction(char*, char*, ProAppData);
-
-bool ScheduleNextDrawingLayout(FILE* log)
-{
-    while (g_pending_layout_index < g_pending_layouts.size())
-    {
-        PendingDrawingLayout& pending = g_pending_layouts[g_pending_layout_index];
-        const ProError display_err =
-            ProMdlDisplay(reinterpret_cast<ProMdl>(pending.drawing));
-        const ProError window_err =
-            ProMdlWindowGet(reinterpret_cast<ProMdl>(pending.drawing), &pending.window_id);
-        ProError activate_err = PRO_TK_E_NOT_FOUND;
-        ProError schedule_err = PRO_TK_E_NOT_FOUND;
-        if (window_err == PRO_TK_NO_ERROR)
-        {
-            activate_err = ProWindowActivate(pending.window_id);
-            schedule_err = activate_err;
-            ++pending.activation_attempts;
-        }
-
-        Log(log,
-            "  deferred layout activate %S display_status=%d window_status=%d window=%d activate_status=%d attempt=%d\n",
-            pending.drawing_name.c_str(),
-            display_err,
-            window_err,
-            pending.window_id,
-            activate_err,
-            pending.activation_attempts);
-
-        if (window_err == PRO_TK_NO_ERROR && activate_err == PRO_TK_NO_ERROR)
-        {
-            const ProError action_err = ProUIDialogAppActionSet(
-                nullptr,
-                DeferredDrawingLayoutAction,
-                nullptr);
-            Log(log, "  deferred layout callback register %S status=%d\n",
-                pending.drawing_name.c_str(), action_err);
-            if (action_err == PRO_TK_NO_ERROR)
+            if (factor < 1.0)
             {
-                g_layout_action_pending = true;
-                return true;
+                if (pass == 2) return false;
+                controller.chosen = ReadableScaleAtMost(controller.chosen * factor);
+                if (controller.chosen <= 0.0 ||
+                    ProDrawingViewScaleSet(drawing, controller.view, controller.chosen) != PRO_TK_NO_ERROR) return false;
+                corrected = true;
             }
-            schedule_err = action_err;
         }
-
-        Log(log, "  FAIL schedule deferred drawing layout for %S\n",
-            pending.drawing_name.c_str());
-        if (schedule_err == PRO_TK_NO_ERROR)
-        {
-            schedule_err = PRO_TK_GENERAL_ERROR;
-        }
-        LogResult(log, pending.drawing_name, "REGEN_OR_SAVE_ERROR", schedule_err);
-        ++g_pending_layout_index;
-    }
-
-    const size_t completed_count = g_pending_layouts.size();
-    g_pending_layouts.clear();
-    g_pending_layout_index = 0;
-    g_layout_action_pending = false;
-    if (completed_count > 0)
-    {
-        ProTKPrintf("Panel drawings: layout processing finished for %d drawing(s)\n",
-                    static_cast<int>(completed_count));
+        if (!corrected) return true;
+        if (!RegenerateSheet(drawing, sheet, log)) return false;
     }
     return false;
 }
 
-void DeferredDrawingLayoutAction(char*, char*, ProAppData)
+bool PositionDrawingViews(ProDrawing drawing, const std::vector<DrawingViewLayout>& layouts, int sheet, FILE* log)
 {
-    g_layout_action_pending = false;
-    FILE* log = OpenLog();
-
-    if (g_pending_layout_index >= g_pending_layouts.size())
+    std::vector<const DrawingViewLayout*> ordered;
+    for (const DrawingViewLayout& layout : layouts) if (layout.sheet == sheet) ordered.push_back(&layout);
+    std::stable_sort(ordered.begin(), ordered.end(), [](const DrawingViewLayout* a, const DrawingViewLayout* b) {
+        return a->depth < b->depth;
+    });
+    for (int pass = 0; pass < 2; ++pass)
     {
-        ScheduleNextDrawingLayout(log);
-        if (log != nullptr)
+        bool moved = false;
+        for (const DrawingViewLayout* layout : ordered)
         {
-            fclose(log);
-        }
-        return;
-    }
-
-    PendingDrawingLayout& pending = g_pending_layouts[g_pending_layout_index];
-    int current_window = -1;
-    const ProError current_err = ProWindowCurrentGet(&current_window);
-    Log(log, "\n--- deferred drawing layout %S ---\n", pending.drawing_name.c_str());
-    Log(log, "  current window status=%d current=%d expected=%d\n",
-        current_err, current_window, pending.window_id);
-
-    if (current_err != PRO_TK_NO_ERROR || current_window != pending.window_id)
-    {
-        if (pending.activation_attempts < 3)
-        {
-            Log(log, "  WARN drawing window is not active; scheduling another activation\n");
-            ScheduleNextDrawingLayout(log);
-            if (log != nullptr)
+            ProPoint3d current[2] = {};
+            if (GetViewOutline(drawing, layout->view, current) != PRO_TK_NO_ERROR) return false;
+            ProVector move = {};
+            for (int axis = 0; axis < 2; ++axis)
             {
-                fclose(log);
+                const double extent = current[1][axis] - current[0][axis];
+                const double available = layout->zone[1][axis] - layout->zone[0][axis];
+                if (extent > available + kOutlineTolerance) return false;
+                const double padding = std::min(available * (1.0 - kViewFitInset) / 2.0,
+                    std::max(0.0, (available - extent) / 2.0));
+                const double low = layout->zone[0][axis] + extent / 2.0 + padding;
+                const double high = std::max(low, layout->zone[1][axis] - extent / 2.0 - padding);
+                const double target = std::clamp(OutlineCenter(layout->outline, axis), low, high);
+                move[axis] = target - OutlineCenter(current, axis);
             }
-            return;
+            if (IsProjectionChild(*layout))
+            {
+                for (const DrawingViewLayout& parent : layouts)
+                    if (parent.view_id == layout->parent_id && parent.sheet == sheet)
+                        for (int axis = 0; axis < 2; ++axis)
+                            if (std::abs(OutlineCenter(layout->outline, axis) - OutlineCenter(parent.outline, axis)) <= kOutlineTolerance)
+                                move[axis] = 0.0; // Keep the native projection alignment to its parent.
+            }
+            if (std::abs(move[0]) <= kOutlineTolerance && std::abs(move[1]) <= kOutlineTolerance) continue;
+            const ProError err = ProDrawingViewMove(drawing, layout->view, move);
+            Log(log, "  position id=%d pass=%d move=(%.3f,%.3f) status=%d\n",
+                layout->view_id, pass + 1, move[0], move[1], err);
+            if (err != PRO_TK_NO_ERROR) return false;
+            moved = true;
         }
-
-        Log(log, "  FAIL drawing window did not become active for %S\n",
-            pending.drawing_name.c_str());
-        LogResult(
-            log,
-            pending.drawing_name,
-            "REGEN_OR_SAVE_ERROR",
-            current_err == PRO_TK_NO_ERROR ? PRO_TK_GENERAL_ERROR : current_err);
+        if (!moved) break;
+        if (!RegenerateSheet(drawing, sheet, log)) return false;
     }
-    else
+    std::vector<DrawingViewLayout> measured;
+    for (const DrawingViewLayout* layout : ordered)
     {
-        const bool regen_ok = RegenerateDrawingSheets(pending.drawing, log);
-        const bool layout_ok =
-            RestoreDrawingViewLayout(pending.drawing, pending.layouts, log);
-        const ProError save_err =
-            ProMdlSave(reinterpret_cast<ProMdl>(pending.drawing));
-        Log(log, "  deferred layout save %S regen_ok=%d layout_ok=%d status=%d\n",
-            pending.drawing_name.c_str(), regen_ok ? 1 : 0, layout_ok ? 1 : 0, save_err);
-        if (regen_ok && layout_ok && save_err == PRO_TK_NO_ERROR)
-        {
-            LogResult(log, pending.drawing_name, "DRAWING_CREATED");
-        }
-        else
-        {
-            LogResult(
-                log,
-                pending.drawing_name,
-                "REGEN_OR_SAVE_ERROR",
-                save_err == PRO_TK_NO_ERROR ? PRO_TK_GENERAL_ERROR : save_err);
-        }
+        DrawingViewLayout current = *layout;
+        if (GetViewOutline(drawing, layout->view, current.outline) != PRO_TK_NO_ERROR) return false;
+        bool fits = true;
+        for (int axis = 0; axis < 2; ++axis)
+            fits = fits && current.outline[0][axis] >= layout->zone[0][axis] - kOutlineTolerance &&
+                current.outline[1][axis] <= layout->zone[1][axis] + kOutlineTolerance;
+        Log(log, "  view result id=%d fits=%d box=(%.3f,%.3f)-(%.3f,%.3f)\n", layout->view_id, fits ? 1 : 0,
+            current.outline[0][0], current.outline[0][1], current.outline[1][0], current.outline[1][1]);
+        if (!fits) return false;
+        for (const DrawingViewLayout& other : measured)
+            if (OutlinesOverlap(current.outline, other.outline)) return false;
+        measured.push_back(current);
     }
+    return true;
+}
 
-    ++g_pending_layout_index;
-    ScheduleNextDrawingLayout(log);
-    if (log != nullptr)
+bool RestoreDrawingViewLayout(ProDrawing drawing, const std::vector<DrawingViewLayout>& captured, FILE* log)
+{
+    if (captured.empty()) return false;
+    std::vector<DrawingViewLayout> layouts = captured;
+    if (!BuildViewZones(&layouts, log)) return false;
+    int original_sheet = 0, sheet_count = 0;
+    if (ProDrawingCurrentSheetGet(drawing, &original_sheet) != PRO_TK_NO_ERROR ||
+        ProDrawingSheetsCount(drawing, &sheet_count) != PRO_TK_NO_ERROR || sheet_count < 1) return false;
+    for (int sheet = 1; sheet <= sheet_count; ++sheet)
     {
-        fclose(log);
+        if (ProDrawingCurrentSheetSet(drawing, sheet) != PRO_TK_NO_ERROR ||
+            !RegenerateSheet(drawing, sheet, log) ||
+            !FitDrawingViewScales(drawing, layouts, sheet, log) ||
+            !PositionDrawingViews(drawing, layouts, sheet, log)) return false;
     }
+    return ProDrawingCurrentSheetSet(drawing, original_sheet) == PRO_TK_NO_ERROR;
 }
 
 std::wstring ModelName(ProMdl model)
@@ -1361,67 +934,6 @@ std::wstring ModelName(ProMdl model)
     }
 
     return std::wstring();
-}
-
-bool IsFlatStateInstance(ProFaminstance* instance)
-{
-    if (instance == nullptr)
-    {
-        return false;
-    }
-
-    ProBoolean is_flat = PRO_B_FALSE;
-    const ProError err = ProFaminstanceIsFlatState(instance, &is_flat);
-    return err == PRO_TK_NO_ERROR && is_flat == PRO_B_TRUE;
-}
-
-bool RetrieveFlatInstanceModel(
-    ProFamtable* family_table,
-    const std::wstring& flat_instance_name,
-    ProMdl* flat_model,
-    FILE* log)
-{
-    if (family_table == nullptr || flat_model == nullptr || flat_instance_name.empty())
-    {
-        return false;
-    }
-
-    ProName name = {};
-    ProFaminstance flat_instance = {};
-    CopyWide(name, flat_instance_name);
-    *flat_model = nullptr;
-
-    ProError err = ProFaminstanceInit(name, family_table, &flat_instance);
-    if (err != PRO_TK_NO_ERROR)
-    {
-        Log(log, "  flat instance %S is absent, init_status=%d\n",
-            flat_instance_name.c_str(), err);
-        return false;
-    }
-
-    ProBoolean is_flat = PRO_B_FALSE;
-    const ProError flat_err = ProFaminstanceIsFlatState(&flat_instance, &is_flat);
-    if (flat_err != PRO_TK_NO_ERROR || is_flat != PRO_B_TRUE)
-    {
-        Log(log, "  instance %S is not a sheetmetal flat state, status=%d is_flat=%d\n",
-            flat_instance_name.c_str(), flat_err, static_cast<int>(is_flat));
-        return false;
-    }
-
-    err = ProFaminstanceMdlGet(&flat_instance, flat_model);
-    if (err != PRO_TK_NO_ERROR)
-    {
-        err = ProFaminstanceRetrieve(&flat_instance, flat_model);
-    }
-
-    if (err != PRO_TK_NO_ERROR || *flat_model == nullptr)
-    {
-        Log(log, "  FAIL retrieve flat instance %S, status=%d\n",
-            flat_instance_name.c_str(), err);
-        return false;
-    }
-
-    return true;
 }
 
 ProMdl TargetModelForTemplateSolid(
@@ -1475,9 +987,11 @@ bool ReplaceDrawingSolidsWithInstances(
     }
 
     *view_layouts = CaptureDrawingViewLayout(drawing, log);
+    if (view_layouts->empty()) return false;
 
     ProSolid* solids = nullptr;
     ProError err = ProDrawingSolidsCollect(drawing, &solids);
+    ToolkitArrayGuard solids_guard(reinterpret_cast<ProArray>(solids));
     if (err != PRO_TK_NO_ERROR || solids == nullptr)
     {
         Log(log, "  FAIL collect drawing solids, status=%d\n", err);
@@ -1488,8 +1002,6 @@ bool ReplaceDrawingSolidsWithInstances(
     err = ProArraySizeGet(reinterpret_cast<ProArray>(solids), &count);
     if (err != PRO_TK_NO_ERROR)
     {
-        ProArray array = reinterpret_cast<ProArray>(solids);
-        ProArrayFree(&array);
         Log(log, "  FAIL get drawing solids count, status=%d\n", err);
         return false;
     }
@@ -1532,18 +1044,11 @@ bool ReplaceDrawingSolidsWithInstances(
         {
             ++replaced;
         }
-        else if (err == PRO_TK_E_FOUND)
-        {
-            ++already_present;
-        }
         else
         {
             ++failed;
         }
     }
-
-    ProArray array = reinterpret_cast<ProArray>(solids);
-    ProArrayFree(&array);
 
     const ProError current_err = ProDrawingCurrentsolidSet(drawing, reinterpret_cast<ProSolid>(instance_model));
     Log(log, "  set current drawing solid status=%d\n", current_err);
@@ -1561,266 +1066,555 @@ bool ReplaceDrawingSolidsWithInstances(
         normal_model_mapped && flat_model_mapped && !view_layouts->empty();
 }
 
-ProError ProcessInstance(ProFaminstance* instance, ProError status, ProAppData data)
+double ElapsedSeconds(Clock::time_point start)
 {
-    if (status != PRO_TK_NO_ERROR || instance == nullptr || data == nullptr)
-    {
-        return PRO_TK_NO_ERROR;
-    }
-
-    VisitContext* context = reinterpret_cast<VisitContext*>(data);
-    const std::wstring instance_name = instance->name;
-
-    if (IsFlatStateInstance(instance) ||
-        EndsWithName(instance_name, context->config.flat_suffix))
-    {
-        ++context->skipped;
-        Log(context->log, "SKIP auxiliary flat instance: %S\n", instance_name.c_str());
-        return PRO_TK_NO_ERROR;
-    }
-
-    ProMdl instance_model = nullptr;
-    ProError err = ProFaminstanceMdlGet(instance, &instance_model);
-    if (err != PRO_TK_NO_ERROR)
-    {
-        err = ProFaminstanceRetrieve(instance, &instance_model);
-    }
-
-    if (err != PRO_TK_NO_ERROR || instance_model == nullptr)
-    {
-        ++context->failed;
-        Log(context->log, "FAIL retrieve instance %S, status=%d\n", instance_name.c_str(), err);
-        LogResult(context->log, instance_name, "CREATE_ERROR", err);
-        return PRO_TK_NO_ERROR;
-    }
-
-    const std::wstring flat_instance_name = instance_name + context->config.flat_suffix;
-    ProMdl flat_model = nullptr;
-    if (!RetrieveFlatInstanceModel(
-            &instance->famtab, flat_instance_name, &flat_model, context->log))
-    {
-        ++context->failed;
-        LogResult(context->log, instance_name, "FLAT_NOT_FOUND", PRO_TK_E_NOT_FOUND);
-        return PRO_TK_NO_ERROR;
-    }
-
-    double length = 0.0;
-    if (context->config.default_template.empty() &&
-        !GetLength(instance_model, context->config, instance_name, &length))
-    {
-        ++context->failed;
-        Log(context->log, "FAIL length not found for %S\n", instance_name.c_str());
-        LogResult(context->log, instance_name, "CREATE_ERROR", PRO_TK_E_NOT_FOUND);
-        return PRO_TK_NO_ERROR;
-    }
-
-    std::wstring drawing_template;
-    if (!SelectTemplate(context->config, length, &drawing_template))
-    {
-        ++context->failed;
-        Log(context->log, "FAIL no template for %S, length=%.3f\n", instance_name.c_str(), length);
-        LogResult(context->log, instance_name, "CREATE_ERROR", PRO_TK_E_NOT_FOUND);
-        return PRO_TK_NO_ERROR;
-    }
-
-    ProMdlName drawing_name = {};
-    ProMdlName template_name = {};
-    ProName generic_name = {};
-    ProMdlnameShortdata model_data = {};
-    ProDrawing drawing = nullptr;
-    ProDwgcreateErrs errors = nullptr;
-
-    CopyWide(drawing_name, instance_name);
-    CopyWide(template_name, drawing_template);
-    if (ProMdlNameGet(context->generic_model, generic_name) != PRO_TK_NO_ERROR)
-    {
-        ++context->failed;
-        Log(context->log, "FAIL generic model name not found for %S\n", instance_name.c_str());
-        LogResult(context->log, instance_name, "CREATE_ERROR", PRO_TK_E_NOT_FOUND);
-        return PRO_TK_NO_ERROR;
-    }
-    const std::wstring flat_template_name =
-        std::wstring(generic_name) + context->config.flat_suffix;
-    FillModelShortData(context->generic_model, generic_name, &model_data);
-
-    err = ProDrawingFromTemplateCreate(
-        drawing_name,
-        template_name,
-        &model_data,
-        PRODWGCREATE_DISPLAY_DRAWING | PRODWGCREATE_WRITE_ERRORS_TO_FILE,
-        &drawing,
-        &errors);
-
-    if (err == PRO_TK_E_FOUND)
-    {
-        ++context->skipped;
-        Log(context->log, "SKIP drawing exists: %S\n", instance_name.c_str());
-        LogResult(context->log, instance_name, "DRAWING_EXISTS", err);
-    }
-    else if (err == PRO_TK_NO_ERROR || err == PRO_TK_DWGCREATE_ERRORS)
-    {
-        Log(context->log, "CREATE %S from %S, status=%d\n",
-            instance_name.c_str(), drawing_template.c_str(), err);
-        LogDrawingCreateErrors(context->log, drawing, errors);
-
-        if (drawing != nullptr)
-        {
-            std::vector<DrawingViewLayout> view_layouts;
-            const bool replacement_ok = ReplaceDrawingSolidsWithInstances(
-                    drawing,
-                    generic_name,
-                    flat_template_name,
-                    flat_instance_name,
-                    instance_model,
-                    flat_model,
-                    &view_layouts,
-                    context->log);
-            if (!replacement_ok)
-            {
-                ++context->failed;
-                Log(context->log, "FAIL drawing models were not replaced for instance %S\n",
-                    instance_name.c_str());
-                LogResult(context->log, instance_name, "CREATE_ERROR", PRO_TK_GENERAL_ERROR);
-            }
-            else
-            {
-                ++context->queued;
-                PendingDrawingLayout pending;
-                pending.drawing = drawing;
-                pending.drawing_name = instance_name;
-                pending.layouts = std::move(view_layouts);
-                g_pending_layouts.push_back(std::move(pending));
-                Log(context->log, "  queued deferred drawing layout for %S\n",
-                    instance_name.c_str());
-            }
-        }
-        else
-        {
-            ++context->failed;
-            Log(context->log, "FAIL drawing handle is null for %S\n", instance_name.c_str());
-            LogResult(context->log, instance_name, "CREATE_ERROR", err);
-        }
-    }
-    else
-    {
-        ++context->failed;
-        Log(context->log, "FAIL create drawing %S from %S, status=%d\n",
-            instance_name.c_str(), drawing_template.c_str(), err);
-        LogResult(context->log, instance_name, "CREATE_ERROR", err);
-    }
-
-    if (errors != nullptr)
-    {
-        ProDwgcreateErrsFree(&errors);
-    }
-
-    return PRO_TK_NO_ERROR;
+    return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-int RunPanelDrawings()
+void LogMemory(FILE* log)
 {
-    FILE* log = OpenLog();
-    Log(log, "\n--- panel drawings run ---\n");
+    PROCESS_MEMORY_COUNTERS_EX memory = {};
+    memory.cb = sizeof(memory);
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory)))
+        Log(log, "MEMORY private_mb=%.1f working_set_mb=%.1f\n",
+            memory.PrivateUsage / 1048576.0, memory.WorkingSetSize / 1048576.0);
+}
 
-    if (!g_pending_layouts.empty() || g_layout_action_pending)
+ProMdl FindSessionModel(const std::wstring& name, ProMdlType type)
+{
+    ProMdlName mdl_name = {};
+    CopyWide(mdl_name, name);
+    ProMdl model = nullptr;
+    return ProMdlnameInit(mdl_name, static_cast<ProMdlfileType>(type), &model) ==
+        PRO_TK_NO_ERROR ? model : nullptr;
+}
+
+bool SessionModelAbsent(const std::wstring& name, ProMdlType type)
+{
+    ProMdlName mdl_name = {};
+    CopyWide(mdl_name, name);
+    ProMdl model = nullptr;
+    // A lookup failure must not be mistaken for successful erasure.
+    return ProMdlnameInit(mdl_name, static_cast<ProMdlfileType>(type), &model) == PRO_TK_E_NOT_FOUND;
+}
+
+bool DrawingFileExists(const std::wstring& directory, const std::wstring& name)
+{
+    const std::wstring path = directory + L"\\" + name + L".drw";
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return true;
+
+    WIN32_FIND_DATAW file = {};
+    HANDLE search = FindFirstFileW((path + L".*").c_str(), &file);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do
     {
-        Log(log, "Panel drawings layout is still processing\n");
-        ProTKPrintf("Panel drawings: previous layout is still processing\n");
-        if (log != nullptr)
+        const wchar_t* version = wcsrchr(file.cFileName, L'.');
+        if (!(file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && version != nullptr &&
+            version[1] != L'\0' &&
+            wcsspn(version + 1, L"0123456789") == wcslen(version + 1))
         {
-            fclose(log);
+            found = true;
+            break;
         }
-        return 0;
-    }
+    } while (FindNextFileW(search, &file));
+    FindClose(search);
+    return found;
+}
 
-    VisitContext context;
-    context.log = log;
+void DrawingBatchAction(char*, char*, ProAppData);
 
-    if (!LoadConfig(&context.config, log))
+void FinishBatch(const char* reason)
+{
+    if (!g_batch) return;
+    if (g_batch->callback_pending)
     {
-        ProTKPrintf("Panel drawings: cannot load panel_drawings.cfg\n");
-        if (log != nullptr)
+        const ProError remove_err = ProUIDialogAppActionRemove(nullptr, DrawingBatchAction, nullptr);
+        if (remove_err != PRO_TK_NO_ERROR)
         {
-            fclose(log);
+            g_batch->stopping = true;
+            Log(g_batch->log, "FAIL remove callback status=%d; stop deferred\n", remove_err);
+            return;
         }
-        return 0;
+        g_batch->callback_pending = false;
     }
+    Log(g_batch->log,
+        "BATCH_END reason=%s created=%d skipped=%d failed=%d processed=%zu total=%zu seconds=%.3f\n",
+        reason, g_batch->created, g_batch->skipped, g_batch->failed,
+        g_batch->index, g_batch->names.size(), ElapsedSeconds(g_batch->started));
+    LogMemory(g_batch->log);
+    ProTKPrintf("Panel drawings: %s; created=%d skipped=%d failed=%d. See panel_drawings.log\n",
+        reason, g_batch->created, g_batch->skipped, g_batch->failed);
+    g_batch.reset();
+}
 
-    ProMdl current_model = nullptr;
-    ProError err = ProMdlCurrentGet(&current_model);
-    if (err != PRO_TK_NO_ERROR || current_model == nullptr)
-    {
-        Log(log, "No current model, status=%d\n", err);
-        ProTKPrintf("Panel drawings: open a generic part or assembly first\n");
-        if (log != nullptr)
-        {
-            fclose(log);
-        }
-        return 0;
-    }
-
-    err = ProMdlTypeGet(current_model, &context.generic_type);
-    if (err != PRO_TK_NO_ERROR ||
-        (context.generic_type != PRO_MDL_PART && context.generic_type != PRO_MDL_ASSEMBLY))
-    {
-        Log(log, "Current model is not a part/assembly, status=%d, type=%d\n", err, context.generic_type);
-        ProTKPrintf("Panel drawings: current model must be a part or assembly\n");
-        if (log != nullptr)
-        {
-            fclose(log);
-        }
-        return 0;
-    }
-
-    context.generic_model = current_model;
-
-    ProFamtable family_table;
-    err = ProFamtableInit(current_model, &family_table);
-    if (err == PRO_TK_NO_ERROR)
-    {
-        err = ProFamtableCheck(&family_table);
-    }
-
+bool ScheduleBatch(BatchPhase phase)
+{
+    g_batch->phase = phase;
+    const ProError err = ProUIDialogAppActionSet(nullptr, DrawingBatchAction, nullptr);
     if (err != PRO_TK_NO_ERROR)
     {
-        Log(log, "Family table is not available or empty, status=%d\n", err);
-        ProTKPrintf("Panel drawings: family table is empty or unavailable\n");
-        if (log != nullptr)
+        Log(g_batch->log, "FAIL schedule phase=%d status=%d; current drawing retained\n",
+            static_cast<int>(phase), err);
+        FinishBatch("callback registration failed");
+        return false;
+    }
+    g_batch->callback_pending = true;
+    return true;
+}
+
+bool IsActiveModel(ProMdl expected, int window)
+{
+    ProMdl active = nullptr;
+    ProMdl owner = nullptr;
+    int current = -1;
+    return ProMdlCurrentGet(&active) == PRO_TK_NO_ERROR && active == expected &&
+        ProWindowCurrentGet(&current) == PRO_TK_NO_ERROR && current == window &&
+        ProWindowMdlGet(window, &owner) == PRO_TK_NO_ERROR && owner == expected;
+}
+
+void ActivateForPhase(int window, BatchPhase phase)
+{
+    if (!ScheduleBatch(phase)) return;
+    // Activation is deferred by Creo. Register first, then yield without further Toolkit calls.
+    const ProError err = ProWindowActivate(window);
+    if (err != PRO_TK_NO_ERROR)
+    {
+        Log(g_batch->log, "FAIL activate window=%d status=%d\n", window, err);
+        g_batch->stopping = true;
+    }
+}
+
+bool InitBatchInstance(const std::wstring& name, ProFaminstance* instance)
+{
+    ProFamtable table = {};
+    ProName instance_name = {};
+    if (name.size() >= std::size(instance_name)) return false;
+    CopyWide(instance_name, name);
+    return ProFamtableInit(g_batch->generic_model, &table) == PRO_TK_NO_ERROR &&
+        ProFaminstanceInit(instance_name, &table, instance) == PRO_TK_NO_ERROR;
+}
+
+void FailJob(const char* result, ProError err)
+{
+    ++g_batch->failed;
+    LogResult(g_batch->log, g_batch->job.drawing_name, result, err);
+    if (g_batch->job.drawing != nullptr)
+    {
+        // Keep the incomplete drawing available for inspection/recovery. Never save it as success.
+        FinishBatch("stopped; incomplete drawing retained in session");
+        return;
+    }
+    ActivateForPhase(g_batch->source_window, BatchPhase::ReturnToSource);
+}
+
+void CreateNextDrawing()
+{
+    DrawingBatch& batch = *g_batch;
+    if (batch.index == batch.names.size())
+    {
+        FinishBatch("finished");
+        return;
+    }
+
+    batch.job = DrawingJob();
+    DrawingJob& job = batch.job;
+    job.started = Clock::now();
+    job.drawing_name = batch.names[batch.index];
+    job.flat_name = job.drawing_name + batch.config.flat_suffix;
+    Log(batch.log, "\nITEM_BEGIN index=%zu total=%zu instance=%S\n",
+        batch.index + 1, batch.names.size(), job.drawing_name.c_str());
+
+    // Check before loading either instance or copying/regenerating the template.
+    if (FindSessionModel(job.drawing_name, PRO_MDL_DRAWING) != nullptr ||
+        DrawingFileExists(batch.working_directory, job.drawing_name))
+    {
+        ++batch.skipped;
+        LogResult(batch.log, job.drawing_name, "DRAWING_EXISTS");
+        ScheduleBatch(BatchPhase::Advance);
+        return;
+    }
+
+    ProFaminstance instance = {};
+    ProFaminstance flat = {};
+    ProBoolean is_flat = PRO_B_FALSE;
+    if (!InitBatchInstance(job.drawing_name, &instance))
+    {
+        FailJob("CREATE_ERROR", PRO_TK_E_NOT_FOUND);
+        return;
+    }
+    if (!InitBatchInstance(job.flat_name, &flat) ||
+        ProFaminstanceIsFlatState(&flat, &is_flat) != PRO_TK_NO_ERROR || !is_flat)
+    {
+        FailJob("FLAT_NOT_FOUND", PRO_TK_E_NOT_FOUND);
+        return;
+    }
+
+    // Record ownership BEFORE retrieval of either instance: retrieval can load dependencies.
+    ProError normal_status = ProFaminstanceMdlGet(&instance, &job.instance_model);
+    ProError flat_status = ProFaminstanceMdlGet(&flat, &job.flat_model);
+    if ((normal_status != PRO_TK_NO_ERROR && normal_status != PRO_TK_E_NOT_FOUND) ||
+        (flat_status != PRO_TK_NO_ERROR && flat_status != PRO_TK_E_NOT_FOUND))
+    {
+        FailJob("CREATE_ERROR", PRO_TK_GENERAL_ERROR);
+        return;
+    }
+    job.own_instance = normal_status == PRO_TK_E_NOT_FOUND;
+    job.own_flat = flat_status == PRO_TK_E_NOT_FOUND;
+    if (job.own_instance) normal_status = ProFaminstanceRetrieve(&instance, &job.instance_model);
+    if (normal_status != PRO_TK_NO_ERROR || job.instance_model == nullptr)
+    {
+        FailJob("CREATE_ERROR", normal_status);
+        return;
+    }
+    if (job.own_flat) flat_status = ProFaminstanceRetrieve(&flat, &job.flat_model);
+    if (flat_status != PRO_TK_NO_ERROR || job.flat_model == nullptr)
+    {
+        FailJob("FLAT_NOT_FOUND", flat_status);
+        return;
+    }
+    Log(batch.log, "TIMING retrieve seconds=%.3f\n", ElapsedSeconds(job.started));
+
+    double length = 0.0;
+    std::wstring selected_template;
+    if ((batch.config.default_template.empty() &&
+            !GetLength(job.instance_model, batch.config, job.drawing_name, &length)) ||
+        !SelectTemplate(batch.config, length, &selected_template))
+    {
+        FailJob("CREATE_ERROR", PRO_TK_E_NOT_FOUND);
+        return;
+    }
+
+    ProMdlName name = {}, template_name = {};
+    CopyWide(name, job.drawing_name);
+    CopyWide(template_name, selected_template);
+    ProMdlnameShortdata model_data = {};
+    FillModelShortData(batch.generic_model, batch.generic_name, &model_data);
+    ProDwgcreateErrs errors = nullptr;
+    const auto create_started = Clock::now();
+    // Open a separate window explicitly, keeping the source generic window intact.
+    const ProError create_err = ProDrawingFromTemplateCreate(name, template_name, &model_data,
+        PRODWGCREATE_WRITE_ERRORS_TO_FILE, &job.drawing, &errors);
+    Log(batch.log, "TIMING create seconds=%.3f status=%d template=%S\n",
+        ElapsedSeconds(create_started), create_err, selected_template.c_str());
+    LogDrawingCreateErrors(batch.log, job.drawing, errors);
+    if (errors != nullptr) ProDwgcreateErrsFree(&errors);
+    if (create_err == PRO_TK_E_FOUND)
+    {
+        job.drawing = nullptr; // An existing drawing is never owned by this run.
+        ++batch.skipped;
+        LogResult(batch.log, job.drawing_name, "DRAWING_EXISTS", create_err);
+        ActivateForPhase(batch.source_window, BatchPhase::ReturnToSource);
+        return;
+    }
+    if (create_err != PRO_TK_NO_ERROR || job.drawing == nullptr)
+    {
+        FailJob("CREATE_ERROR", create_err);
+        return;
+    }
+    ProError err = ProObjectwindowMdlnameCreate(name, PRO_DRAWING, &job.window_id);
+    if (err == PRO_TK_NO_ERROR) err = ProMdlDisplay(reinterpret_cast<ProMdl>(job.drawing));
+    if (err != PRO_TK_NO_ERROR)
+    {
+        FailJob("CREATE_ERROR", err);
+        return;
+    }
+    job.activation_attempts = 1;
+    ActivateForPhase(job.window_id, BatchPhase::Layout);
+}
+
+bool RefreshViewHandles(ProDrawing drawing, std::vector<DrawingViewLayout>* layouts)
+{
+    for (DrawingViewLayout& layout : *layouts)
+    {
+        if (ProDrawingViewInit(drawing, layout.view_id, &layout.view) != PRO_TK_NO_ERROR ||
+            ProDrawingViewInit(drawing, layout.scale_view_id, &layout.scale_view) != PRO_TK_NO_ERROR)
+            return false;
+    }
+    return true;
+}
+
+void LayoutCurrentDrawing()
+{
+    DrawingBatch& batch = *g_batch;
+    DrawingJob& job = batch.job;
+    if (FindSessionModel(job.drawing_name, PRO_MDL_DRAWING) != reinterpret_cast<ProMdl>(job.drawing))
+    {
+        FinishBatch("drawing removed or replaced during processing");
+        return;
+    }
+    if (!IsActiveModel(reinterpret_cast<ProMdl>(job.drawing), job.window_id))
+    {
+        if (++job.activation_attempts <= 3)
+            ActivateForPhase(job.window_id, BatchPhase::Layout);
+        else FailJob("REGEN_OR_SAVE_ERROR", PRO_TK_BAD_CONTEXT);
+        return;
+    }
+
+    const auto layout_started = Clock::now();
+    if (!ReplaceDrawingSolidsWithInstances(job.drawing, batch.generic_name,
+            batch.generic_name + batch.config.flat_suffix, job.flat_name,
+            job.instance_model, job.flat_model, &job.layouts, batch.log) ||
+        !RefreshViewHandles(job.drawing, &job.layouts) ||
+        !RestoreDrawingViewLayout(job.drawing, job.layouts, batch.log))
+    {
+        FailJob("REGEN_OR_SAVE_ERROR", PRO_TK_GENERAL_ERROR);
+        return;
+    }
+    Log(batch.log, "TIMING layout seconds=%.3f\n", ElapsedSeconds(layout_started));
+    const auto save_started = Clock::now();
+    const ProError save_err = ProMdlSave(reinterpret_cast<ProMdl>(job.drawing));
+    Log(batch.log, "TIMING save seconds=%.3f status=%d\n", ElapsedSeconds(save_started), save_err);
+    if (save_err != PRO_TK_NO_ERROR)
+    {
+        FailJob("REGEN_OR_SAVE_ERROR", save_err);
+        return;
+    }
+    ++batch.created;
+    LogResult(batch.log, job.drawing_name, "DRAWING_CREATED");
+    job.layouts.clear();
+    job.activation_attempts = 1;
+    ActivateForPhase(batch.source_window, BatchPhase::ReturnToSource);
+}
+
+void EraseOwnedInstance(const std::wstring& name, bool owned, BatchPhase next)
+{
+    if (!owned)
+    {
+        ScheduleBatch(next);
+        return;
+    }
+    ProFaminstance instance = {};
+    ProMdl model = nullptr;
+    if (!InitBatchInstance(name, &instance))
+    {
+        FinishBatch("family table changed; cleanup stopped");
+        return;
+    }
+    const ProError get_err = ProFaminstanceMdlGet(&instance, &model);
+    if (get_err == PRO_TK_E_NOT_FOUND)
+    {
+        ScheduleBatch(next);
+        return;
+    }
+    int window = -1;
+    if (get_err != PRO_TK_NO_ERROR || model == nullptr || model == g_batch->generic_model ||
+        ProMdlWindowGet(model, &window) == PRO_TK_NO_ERROR)
+    {
+        FinishBatch("instance in use; cleanup stopped");
+        return;
+    }
+    if (!ScheduleBatch(next)) return;
+    const ProError err = ProFaminstanceErase(&instance);
+    Log(g_batch->log, "CLEANUP instance=%S status=%d\n", name.c_str(), err);
+    if (err != PRO_TK_NO_ERROR && err != PRO_TK_E_NOT_FOUND) g_batch->stopping = true;
+    // No Toolkit calls after erasure. The next callback verifies it completed.
+}
+
+void AdvanceBatch()
+{
+    DrawingBatch& batch = *g_batch;
+    if (batch.stopping)
+    {
+        FinishBatch("operation failed; remaining models retained");
+        return;
+    }
+    ProPath directory = {};
+    if (FindSessionModel(batch.generic_name, batch.generic_type) != batch.generic_model ||
+        ProDirectoryCurrentGet(directory) != PRO_TK_NO_ERROR ||
+        !SameName(directory, batch.working_directory))
+    {
+        FinishBatch("source model or working directory changed");
+        return;
+    }
+
+    DrawingJob& job = batch.job;
+    if (batch.phase != BatchPhase::Layout && batch.phase != BatchPhase::ReturnToSource &&
+        !IsActiveModel(batch.generic_model, batch.source_window))
+    {
+        FinishBatch("active model changed; models retained");
+        return;
+    }
+    switch (batch.phase)
+    {
+    case BatchPhase::Create:
+        CreateNextDrawing();
+        break;
+    case BatchPhase::Layout:
+        LayoutCurrentDrawing();
+        break;
+    case BatchPhase::ReturnToSource:
+        if (!IsActiveModel(batch.generic_model, batch.source_window))
         {
-            fclose(log);
+            if (++job.activation_attempts <= 3)
+                ActivateForPhase(batch.source_window, BatchPhase::ReturnToSource);
+            else FinishBatch("source window unavailable; models retained");
+            break;
         }
-        return 0;
+        if (job.window_id >= 0)
+        {
+            ProMdl owner = nullptr;
+            if (job.window_id == batch.source_window ||
+                ProWindowMdlGet(job.window_id, &owner) != PRO_TK_NO_ERROR ||
+                owner != reinterpret_cast<ProMdl>(job.drawing) ||
+                ProWindowDelete(job.window_id) != PRO_TK_NO_ERROR)
+            {
+                FinishBatch("cannot close generated drawing window");
+                break;
+            }
+        }
+        ScheduleBatch(BatchPhase::EraseDrawing);
+        break;
+    case BatchPhase::EraseDrawing:
+        if (job.drawing == nullptr)
+        {
+            ScheduleBatch(BatchPhase::EraseFlat);
+            break;
+        }
+        if (FindSessionModel(job.drawing_name, PRO_MDL_DRAWING) != reinterpret_cast<ProMdl>(job.drawing))
+        {
+            FinishBatch("drawing changed before cleanup");
+            break;
+        }
+        if (!ScheduleBatch(BatchPhase::EraseFlat)) break;
+        {
+            const ProError err = ProMdlErase(reinterpret_cast<ProMdl>(job.drawing));
+            Log(batch.log, "CLEANUP drawing=%S status=%d\n", job.drawing_name.c_str(), err);
+            if (err != PRO_TK_NO_ERROR) batch.stopping = true;
+        }
+        break; // Yield immediately after ProMdlErase, including for a non-active drawing.
+    case BatchPhase::EraseFlat:
+        if (job.drawing != nullptr && !SessionModelAbsent(job.drawing_name, PRO_MDL_DRAWING))
+        {
+            FinishBatch("drawing still in session after erase");
+            break;
+        }
+        job.drawing = nullptr;
+        EraseOwnedInstance(job.flat_name, job.own_flat, BatchPhase::EraseInstance);
+        break;
+    case BatchPhase::EraseInstance:
+        if (job.own_flat && !SessionModelAbsent(job.flat_name, batch.generic_type))
+        {
+            FinishBatch("flat instance still in use after erase");
+            break;
+        }
+        EraseOwnedInstance(job.drawing_name, job.own_instance, BatchPhase::Advance);
+        break;
+    case BatchPhase::Advance:
+        if (job.own_instance && !SessionModelAbsent(job.drawing_name, batch.generic_type))
+        {
+            FinishBatch("instance still in use after erase");
+            break;
+        }
+        Log(batch.log, "ITEM_END instance=%S seconds=%.3f\n",
+            job.drawing_name.c_str(), ElapsedSeconds(job.started));
+        LogMemory(batch.log);
+        ++batch.index;
+        ScheduleBatch(BatchPhase::Create);
+        break;
     }
+}
 
-    err = ProFamtableInstanceVisit(&family_table, ProcessInstance, nullptr, reinterpret_cast<ProAppData>(&context));
-    Log(log, "Visit done: queued=%d skipped=%d failed=%d visit_status=%d\n",
-        context.queued, context.skipped, context.failed, err);
-    ProTKPrintf("Panel drawings: queued=%d skipped=%d failed=%d\n",
-                context.queued, context.skipped, context.failed);
-
-    if (!g_pending_layouts.empty())
+void DrawingBatchAction(char*, char*, ProAppData)
+{
+    if (!g_batch) return;
+    g_batch->callback_pending = false;
+    if (g_batch->in_callback)
     {
-        g_pending_layout_index = 0;
-        const bool scheduled = ScheduleNextDrawingLayout(log);
-        Log(log, "Deferred drawing layout queue: count=%zu scheduled=%d\n",
-            g_pending_layouts.size(), scheduled ? 1 : 0);
+        g_batch->stopping = true;
+        return;
     }
-
-    if (log != nullptr)
+    g_batch->in_callback = true;
+    try { AdvanceBatch(); }
+    catch (...)
     {
-        fclose(log);
+        // C++ exceptions must never cross the C callback boundary into Creo.
+        FinishBatch("unexpected C++ exception; current models retained");
     }
+    if (g_batch) g_batch->in_callback = false;
+}
 
+ProError CollectInstanceName(ProFaminstance* instance, ProError status, ProAppData data)
+{
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (instance == nullptr || data == nullptr) return PRO_TK_BAD_INPUTS;
+    DrawingBatch& batch = *static_cast<DrawingBatch*>(data);
+    try
+    {
+        if (EndsWithName(instance->name, batch.config.flat_suffix)) return PRO_TK_NO_ERROR;
+        ProBoolean is_flat = PRO_B_FALSE;
+        const ProError err = ProFaminstanceIsFlatState(instance, &is_flat);
+        if (err != PRO_TK_NO_ERROR) return err;
+        if (!is_flat) batch.names.emplace_back(instance->name);
+        return PRO_TK_NO_ERROR;
+    }
+    catch (...) { return PRO_TK_GENERAL_ERROR; }
+}
+
+int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
+{
+    if (g_batch) return 0;
+    try
+    {
+        auto batch = std::make_unique<DrawingBatch>();
+        batch->log = OpenLog();
+        if (batch->log == nullptr)
+        {
+            ProTKPrintf("Panel drawings: cannot write panel_drawings.log in TEXT_DIR\n");
+            return 0;
+        }
+        if (!LoadConfig(&batch->config, batch->log))
+        {
+            ProTKPrintf("Panel drawings: check config/panel_drawings.cfg\n");
+            return 0;
+        }
+        ProPath directory = {};
+        ProFamtable table = {};
+        if (ProMdlCurrentGet(&batch->generic_model) != PRO_TK_NO_ERROR ||
+            batch->generic_model == nullptr ||
+            ProMdlTypeGet(batch->generic_model, &batch->generic_type) != PRO_TK_NO_ERROR ||
+            (batch->generic_type != PRO_MDL_PART && batch->generic_type != PRO_MDL_ASSEMBLY) ||
+            ProMdlWindowGet(batch->generic_model, &batch->source_window) != PRO_TK_NO_ERROR ||
+            ProDirectoryCurrentGet(directory) != PRO_TK_NO_ERROR ||
+            ProFamtableInit(batch->generic_model, &table) != PRO_TK_NO_ERROR ||
+            ProFamtableCheck(&table) != PRO_TK_NO_ERROR)
+        {
+            ProTKPrintf("Panel drawings: activate a generic part/assembly with a family table\n");
+            return 0;
+        }
+        batch->generic_name = ModelName(batch->generic_model);
+        batch->working_directory = directory;
+        const ProError err = ProFamtableInstanceVisit(&table, CollectInstanceName, nullptr, batch.get());
+        if (err != PRO_TK_NO_ERROR || batch->generic_name.empty())
+        {
+            Log(batch->log, "FAIL collect family table status=%d\n", err);
+            ProTKPrintf("Panel drawings: cannot read family table; see panel_drawings.log\n");
+            return 0;
+        }
+        Log(batch->log, "\nBATCH_BEGIN algorithm=%s generic=%S count=%zu directory=%S\n",
+            kLayoutVersion, batch->generic_name.c_str(), batch->names.size(), directory);
+        LogMemory(batch->log);
+        g_batch = std::move(batch);
+        ScheduleBatch(BatchPhase::Create);
+    }
+    catch (...)
+    {
+        if (g_batch) FinishBatch("cannot start batch");
+        else ProTKPrintf("Panel drawings: cannot start batch\n");
+    }
     return 0;
 }
 
 uiCmdAccessState AccessAvailable(uiCmdAccessMode)
 {
-    return ACCESS_AVAILABLE;
+    return g_batch ? ACCESS_UNAVAILABLE : ACCESS_AVAILABLE;
 }
 }
 
-extern "C" __declspec(dllexport) int user_initialize(
+static int InitializePlugin(
     int argc,
     char* argv[],
     char* version,
@@ -1833,8 +1627,16 @@ extern "C" __declspec(dllexport) int user_initialize(
     (void)build;
     (void)errbuf;
 
+    ProPath text_path = {};
+    if (ProToolkitApplTextPathGet(text_path) != PRO_TK_NO_ERROR || text_path[0] == L'\0')
+    {
+        if (errbuf != nullptr) wcsncpy_s(errbuf, 80, L"panel_drawings: invalid TEXT_DIR", _TRUNCATE);
+        return -1;
+    }
+    g_application_path = text_path;
     FILE* log = OpenLog();
     Log(log, "\n--- panel drawings initialize ---\n");
+    Log(log, "layout_algorithm=%s\n", kLayoutVersion);
     Log(log, "version=%s build=%s\n", version != nullptr ? version : "", build != nullptr ? build : "");
 
     wchar_t ribbon_save_option[] = L"tk_enable_ribbon_custom_save";
@@ -1848,7 +1650,7 @@ extern "C" __declspec(dllexport) int user_initialize(
     uiCmdCmdId command_id = nullptr;
     ProError status = ProCmdActionAdd(
         "PanelDrawingsCreate",
-        reinterpret_cast<uiCmdCmdActFn>(RunPanelDrawings),
+        RunPanelDrawings,
         uiProe2ndImmediate,
         AccessAvailable,
         PRO_B_TRUE,
@@ -1859,12 +1661,12 @@ extern "C" __declspec(dllexport) int user_initialize(
     {
         Log(log, "ProCmdActionAdd status=%d command already registered\n", status);
         status = ProCmdCmdIdFind("PanelDrawingsCreate", &command_id);
-        Log(log, "ProCmdCmdIdFind status=%d command_id=%d\n", status, command_id);
+        Log(log, "ProCmdCmdIdFind status=%d command_id=%p\n", status, command_id);
     }
 
     if (status == PRO_TK_NO_ERROR && command_id != nullptr)
     {
-        Log(log, "ProCmdActionAdd status=%d command_id=%d\n", status, command_id);
+        Log(log, "ProCmdActionAdd status=%d command_id=%p\n", status, command_id);
         const ProError icon_status = ProCmdIconSet(
             command_id,
             const_cast<char*>(kCommandIcon));
@@ -1907,20 +1709,30 @@ extern "C" __declspec(dllexport) int user_initialize(
     return status == PRO_TK_NO_ERROR ? 0 : static_cast<int>(status);
 }
 
+extern "C" __declspec(dllexport) int user_initialize(
+    int argc, char* argv[], char* version, char* build, wchar_t errbuf[80])
+{
+    try { return InitializePlugin(argc, argv, version, build, errbuf); }
+    catch (...)
+    {
+        if (errbuf != nullptr) wcsncpy_s(errbuf, 80, L"panel_drawings: initialization exception", _TRUNCATE);
+        return -1;
+    }
+}
+
 extern "C" __declspec(dllexport) void user_terminate()
 {
     FILE* log = OpenLog();
-    if (g_layout_action_pending)
+    if (g_batch && g_batch->callback_pending)
     {
         const ProError remove_err = ProUIDialogAppActionRemove(
             nullptr,
-            DeferredDrawingLayoutAction,
+            DrawingBatchAction,
             nullptr);
         Log(log, "deferred layout callback remove status=%d\n", remove_err);
     }
-    g_pending_layouts.clear();
-    g_pending_layout_index = 0;
-    g_layout_action_pending = false;
+    // Do not erase models on unload: an unsaved drawing may need recovery.
+    g_batch.reset();
     Log(log, "--- panel drawings terminate ---\n");
     if (log != nullptr)
     {

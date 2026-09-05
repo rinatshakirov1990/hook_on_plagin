@@ -6,15 +6,18 @@
 C:\Program Files\PTC\Creo 8.0.12.0\Common Files\protoolkit
 
 Документация:
-- Локальный PDF: C:\С++\plagin_creo_8\hook_on_plagin\docs\tkuse.pdf
+- Локальные PDF: C:\project_C++\plagin\dox (tkuse.pdf — руководство 8.0.12.0).
+- Ссылка на API: C:\project_C++\plagin\dox\api.txt. Сейчас она ведёт на справку 11.0;
+  для этого плагина проверяй доступность и контракты API по установленному SDK Creo 8.
 
 - Онлайн документация Creo Toolkit:
   file:///C:/Program%20Files/PTC/Creo%208.0.12.0/Common%20Files/protoolkit/protkdoc/manual0/loadApiWizard.html
   file:///C:/Program%20Files/PTC/Creo%208.0.12.0/Common%20Files/protoolkit/protkdoc/manual0/tkusetoc.htm
 
 Перед ответами по Creo Toolkit сначала проверяй документацию:
-1. docs/tkuse.pdf
-3. онлайн документацию PTC по ссылке выше
+1. C:\project_C++\plagin\dox\tkuse.pdf
+2. документацию и заголовки установленного SDK Creo 8 по путям выше
+3. онлайн документацию PTC по ссылке из api.txt
 
 Если нужно найти функцию, структуру или пример, ищи в документации PTC и объясняй по ней.
 

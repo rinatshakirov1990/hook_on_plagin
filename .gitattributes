@@ -1,0 +1,8 @@
+# Creo native files must retain their exact bytes, including fixed-width indexes.
+*.prt.* binary
+*.drw.* binary
+*.idx binary
+
+# Windows launch scripts must also work when extracted from GitHub archives.
+*.bat text eol=crlf
+*.cmd text eol=crlf

@@ -1,0 +1,522 @@
+// Contract tests use the real Creo 8 headers and a deterministic Toolkit simulation.
+// They verify lifecycle/order/error handling; geometric correctness still requires Creo.
+#include "../src/panel_drawings.cpp"
+#include <map>
+#include <stdexcept>
+#include <functional>
+#include <limits>
+
+namespace fake
+{
+extern bool contract_failed;
+void Check(bool condition, const char* message)
+{
+    if (!condition) { contract_failed = true; throw std::runtime_error(message); }
+}
+#define CHECK(condition) fake::Check((condition), #condition)
+
+struct View
+{
+    int id, sheet;
+    double x, y, width = 40, height = 20, scale = 1, geometry = 1;
+    double geometry_y = 1;
+    ProViewType type = PRO_VIEW_GENERAL;
+    int parent_id = 0;
+};
+struct Model
+{
+    std::wstring name;
+    ProMdlType type = PRO_MDL_PART;
+    bool loaded = true;
+    int sheet = 1;
+    std::vector<View> views;
+    std::vector<ProSolid> solids;
+};
+std::vector<std::unique_ptr<Model>> models;
+std::map<int, ProMdl> windows;
+std::map<void*, int> arrays;
+std::vector<std::wstring> names;
+std::vector<std::wstring> saved;
+std::map<std::wstring, double> saved_root_scales;
+ProMdl generic = nullptr, generic_flat = nullptr;
+int active_window = 1, next_window = 2, activate_on_return = -1;
+ProMdl erase_on_return = nullptr;
+ProUIAction pending_action = nullptr;
+bool requires_yield = false;
+bool contract_failed = false;
+bool fail_save = false, fail_regen = false, fail_replace = false;
+bool fail_activate = false, fail_schedule = false, fail_erase = false;
+bool template_errors = false, fail_outline = false, nested_command = false;
+bool invalid_view_handle = false;
+bool nan_outline = false;
+bool hook_fixture = false;
+int max_drawings = 0, max_windows = 0, max_models = 0, retrieve_count = 0, regen_count = 0;
+std::wstring absent_flat;
+std::wstring working_directory = L"C:\\panel_drawings_contract_tests_unused";
+
+void Api()
+{
+    if (requires_yield)
+    {
+        contract_failed = true;
+        throw std::runtime_error("Toolkit call before returning after activate/erase");
+    }
+}
+Model& M(ProMdl model) { CHECK(model != nullptr); return *reinterpret_cast<Model*>(model); }
+View& V(ProView view) { CHECK(view != nullptr); return *reinterpret_cast<View*>(view); }
+ProMdl Find(const std::wstring& name, ProMdlType type)
+{
+    for (const auto& model : models)
+        if (model->loaded && SameName(model->name, name) && model->type == type)
+            return reinterpret_cast<ProMdl>(model.get());
+    return nullptr;
+}
+int LoadedDrawings()
+{
+    int count = 0;
+    for (const auto& model : models) if (model->loaded && model->type == PRO_MDL_DRAWING) ++count;
+    return count;
+}
+ProMdl Add(std::wstring name, ProMdlType type)
+{
+    auto model = std::make_unique<Model>();
+    model->name = std::move(name);
+    model->type = type;
+    ProMdl result = reinterpret_cast<ProMdl>(model.get());
+    models.push_back(std::move(model));
+    max_drawings = std::max(max_drawings, LoadedDrawings());
+    int loaded = 0;
+    for (const auto& item : models) if (item->loaded) ++loaded;
+    max_models = std::max(max_models, loaded);
+    return result;
+}
+template<class T> void Array(const std::vector<T>& items, T** output)
+{
+    *output = static_cast<T*>(malloc(items.size() * sizeof(T)));
+    std::copy(items.begin(), items.end(), *output);
+    arrays[*output] = static_cast<int>(items.size());
+}
+void ActiveDrawing(ProDrawing drawing)
+{
+    CHECK(windows[active_window] == reinterpret_cast<ProMdl>(drawing));
+    CHECK(M(reinterpret_cast<ProMdl>(drawing)).loaded);
+}
+void Reset(int count = 25)
+{
+    g_batch.reset();
+    CHECK(arrays.empty());
+    models.clear(); windows.clear(); names.clear(); saved.clear(); saved_root_scales.clear();
+    active_window = 1; next_window = 2; activate_on_return = -1;
+    erase_on_return = nullptr; pending_action = nullptr;
+    requires_yield = contract_failed = false;
+    fail_save = fail_regen = fail_replace = fail_activate = fail_schedule = fail_erase = false;
+    template_errors = fail_outline = nested_command = invalid_view_handle = false;
+    nan_outline = false;
+    hook_fixture = false;
+    max_drawings = max_windows = max_models = retrieve_count = regen_count = 0;
+    absent_flat.clear();
+    working_directory = L"C:\\panel_drawings_contract_tests_unused";
+    generic = Add(L"PANEL", PRO_MDL_PART);
+    generic_flat = Add(L"PANEL_FLAT", PRO_MDL_PART);
+    windows[1] = generic;
+    for (int i = 1; i <= count; ++i) names.push_back(L"PANEL_" + std::to_wstring(i));
+    // Exercise the public command and real config parsing, not a duplicate queue implementation.
+    g_application_path = L".\\x64\\Tests\\runtime";
+}
+void ReturnToCreo()
+{
+    requires_yield = false;
+    if (erase_on_return != nullptr)
+    {
+        M(erase_on_return).loaded = false;
+        erase_on_return = nullptr;
+    }
+    if (activate_on_return != -1)
+    {
+        active_window = activate_on_return;
+        activate_on_return = -1;
+    }
+}
+void Pump()
+{
+    for (int steps = 0; pending_action != nullptr; ++steps)
+    {
+        CHECK(steps < 20000);
+        ReturnToCreo();
+        ProUIAction action = pending_action;
+        pending_action = nullptr;
+        action(nullptr, nullptr, nullptr);
+    }
+    ReturnToCreo();
+    CHECK(!contract_failed);
+    CHECK(!g_batch);
+    CHECK(arrays.empty());
+}
+void Run()
+{
+    RunPanelDrawings(nullptr, nullptr, nullptr);
+    Pump();
+}
+}
+
+ProError ProArrayFree(ProArray* array)
+{ fake::Api(); CHECK(fake::arrays.erase(*array) == 1); free(*array); *array = nullptr; return PRO_TK_NO_ERROR; }
+ProError ProArraySizeGet(ProArray array, int* size)
+{ fake::Api(); *size = fake::arrays.at(array); return PRO_TK_NO_ERROR; }
+ProError ProToolkitApplTextPathGet(ProPath path)
+{ fake::Api(); wcscpy_s(path, PRO_PATH_SIZE, L"."); return PRO_TK_NO_ERROR; }
+ProError ProDirectoryCurrentGet(ProPath path)
+{ fake::Api(); wcscpy_s(path, PRO_PATH_SIZE, fake::working_directory.c_str()); return PRO_TK_NO_ERROR; }
+ProError ProMdlCurrentGet(ProMdl* model)
+{ fake::Api(); *model = fake::windows[fake::active_window]; return PRO_TK_NO_ERROR; }
+ProError ProMdlnameInit(ProMdlName name, ProMdlfileType type, ProMdl* model)
+{ fake::Api(); *model = fake::Find(name, static_cast<ProMdlType>(type)); return *model ? PRO_TK_NO_ERROR : PRO_TK_E_NOT_FOUND; }
+ProError ProMdlTypeGet(ProMdl model, ProMdlType* type)
+{ fake::Api(); *type = fake::M(model).type; return PRO_TK_NO_ERROR; }
+ProError ProMdlNameGet(ProMdl model, ProName name)
+{ fake::Api(); wcscpy_s(name, PRO_NAME_SIZE, fake::M(model).name.c_str()); return PRO_TK_NO_ERROR; }
+ProError ProMdlExtensionGet(ProMdl, ProMdlExtension ext)
+{ fake::Api(); wcscpy_s(ext, 4, L"prt"); return PRO_TK_NO_ERROR; }
+ProError ProMdlWindowGet(ProMdl model, int* id)
+{
+    fake::Api();
+    for (const auto& window : fake::windows) if (window.second == model) { *id = window.first; return PRO_TK_NO_ERROR; }
+    return PRO_TK_E_NOT_FOUND;
+}
+ProError ProWindowMdlGet(int id, ProMdl* model)
+{ fake::Api(); *model = fake::windows[id]; return *model ? PRO_TK_NO_ERROR : PRO_TK_E_NOT_FOUND; }
+ProError ProWindowCurrentGet(int* id)
+{ fake::Api(); *id = fake::active_window; return PRO_TK_NO_ERROR; }
+ProError ProWindowActivate(int id)
+{
+    fake::Api();
+    if (fake::fail_activate) return PRO_TK_GENERAL_ERROR;
+    CHECK(fake::windows.count(id) != 0);
+    fake::activate_on_return = id;
+    fake::requires_yield = true;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProWindowDelete(int id)
+{ fake::Api(); CHECK(id != fake::active_window); CHECK(id != 1); fake::windows.erase(id); return PRO_TK_NO_ERROR; }
+ProError ProObjectwindowMdlnameCreate(ProMdlName name, ProType, int* id)
+{
+    fake::Api(); *id = fake::next_window++;
+    fake::windows[*id] = fake::Find(name, PRO_MDL_DRAWING);
+    fake::max_windows = std::max(fake::max_windows, static_cast<int>(fake::windows.size()));
+    return PRO_TK_NO_ERROR;
+}
+ProError ProMdlDisplay(ProMdl model)
+{ fake::Api(); CHECK(fake::M(model).loaded); return PRO_TK_NO_ERROR; }
+ProError ProMdlSave(ProMdl model)
+{
+    fake::Api(); fake::ActiveDrawing(reinterpret_cast<ProDrawing>(model));
+    if (fake::fail_save) return PRO_TK_GENERAL_ERROR;
+    if (fake::hook_fixture)
+    {
+        const auto& views = fake::M(model).views;
+        for (const auto& view : views) if (view.id == 3) fake::saved_root_scales[fake::M(model).name] = view.scale;
+        for (size_t i = 0; i < views.size(); ++i)
+        {
+            ProPoint3d a[2] = {};
+            ProDrawingViewOutlineGet(reinterpret_cast<ProDrawing>(model),
+                reinterpret_cast<ProView>(const_cast<fake::View*>(&views[i])), a);
+            CHECK(a[0][0] >= 87.719 - 0.1 && a[1][0] <= 830.668 + 0.1);
+            CHECK(a[0][1] >= 191.265 - 0.1 && a[1][1] <= 642.255 + 0.1);
+            for (size_t j = i + 1; j < views.size(); ++j)
+            {
+                ProPoint3d b[2] = {};
+                ProDrawingViewOutlineGet(reinterpret_cast<ProDrawing>(model),
+                    reinterpret_cast<ProView>(const_cast<fake::View*>(&views[j])), b);
+                const bool separated = a[1][0] + 15 <= b[0][0] || b[1][0] + 15 <= a[0][0] ||
+                    a[1][1] + 15 <= b[0][1] || b[1][1] + 15 <= a[0][1];
+                CHECK(separated);
+            }
+        }
+    }
+    fake::saved.push_back(fake::M(model).name);
+    return PRO_TK_NO_ERROR;
+}
+ProError ProMdlErase(ProMdl model)
+{
+    fake::Api(); CHECK(model != fake::generic); CHECK(fake::M(model).type == PRO_MDL_DRAWING);
+    CHECK(fake::windows[fake::active_window] != model);
+    for (const auto& window : fake::windows) CHECK(window.second != model);
+    if (fake::fail_erase) return PRO_TK_GENERAL_ERROR;
+    fake::erase_on_return = model; fake::requires_yield = true;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIDialogAppActionSet(char*, ProUIAction action, ProAppData)
+{ fake::Api(); if (fake::fail_schedule) return PRO_TK_GENERAL_ERROR; CHECK(!fake::pending_action); fake::pending_action = action; return PRO_TK_NO_ERROR; }
+ProError ProUIDialogAppActionRemove(char*, ProUIAction, ProAppData)
+{ fake::Api(); fake::pending_action = nullptr; return PRO_TK_NO_ERROR; }
+ProError ProFamtableInit(ProMdl model, ProFamtable* table)
+{ fake::Api(); CHECK(model == fake::generic); *table = {}; return PRO_TK_NO_ERROR; }
+ProError ProFamtableCheck(ProFamtable*) { fake::Api(); return PRO_TK_NO_ERROR; }
+ProError ProFamtableInstanceVisit(ProFamtable* table, ProFamtableInstanceAction visit, ProFamtableInstanceFilter, ProAppData data)
+{
+    fake::Api();
+    for (const auto& name : fake::names)
+        for (const auto& suffix : { L"", L"_FLAT" })
+        {
+            ProFaminstance instance = {}; instance.famtab = *table;
+            CopyWide(instance.name, name + suffix);
+            const ProError err = visit(&instance, PRO_TK_NO_ERROR, data);
+            if (err != PRO_TK_NO_ERROR) return err;
+        }
+    return PRO_TK_NO_ERROR;
+}
+ProError ProFaminstanceInit(ProName name, ProFamtable* table, ProFaminstance* instance)
+{ fake::Api(); if (SameName(name, fake::absent_flat)) return PRO_TK_E_NOT_FOUND; CopyWide(instance->name, name); instance->famtab = *table; return PRO_TK_NO_ERROR; }
+ProError ProFaminstanceIsFlatState(ProFaminstance* instance, ProBoolean* flat)
+{ fake::Api(); *flat = EndsWithName(instance->name, L"_FLAT") ? PRO_B_TRUE : PRO_B_FALSE; return PRO_TK_NO_ERROR; }
+ProError ProFaminstanceMdlGet(ProFaminstance* instance, ProMdl* model)
+{ fake::Api(); *model = fake::Find(instance->name, PRO_MDL_PART); return *model ? PRO_TK_NO_ERROR : PRO_TK_E_NOT_FOUND; }
+ProError ProFaminstanceRetrieve(ProFaminstance* instance, ProMdl* model)
+{ fake::Api(); ++fake::retrieve_count; *model = fake::Add(instance->name, PRO_MDL_PART); return PRO_TK_NO_ERROR; }
+ProError ProFaminstanceErase(ProFaminstance* instance)
+{
+    fake::Api(); CHECK(fake::LoadedDrawings() == 0 || fake::Find(L"PANEL_1", PRO_MDL_DRAWING));
+    fake::erase_on_return = fake::Find(instance->name, PRO_MDL_PART);
+    CHECK(fake::erase_on_return != nullptr); CHECK(fake::erase_on_return != fake::generic);
+    fake::requires_yield = true;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingFromTemplateCreate(ProMdlName name, ProMdlName, ProMdlnameShortdata*, ProDwgcreateOptions options, ProDrawing* drawing, ProDwgcreateErrs* errors)
+{
+    fake::Api(); CHECK(!(options & PRODWGCREATE_DISPLAY_DRAWING));
+    if (fake::nested_command) RunPanelDrawings(nullptr, nullptr, nullptr);
+    const ProMdl model = fake::Add(name, PRO_MDL_DRAWING);
+    *drawing = reinterpret_cast<ProDrawing>(model); *errors = nullptr;
+    auto& data = fake::M(model);
+    data.solids = { reinterpret_cast<ProSolid>(fake::generic), reinterpret_cast<ProSolid>(fake::generic_flat) };
+    for (int sheet = 1; sheet <= 2; ++sheet)
+        for (int view = 0; view < 4; ++view)
+            data.views.push_back({ sheet * 10 + view, sheet, 100.0 + view * 150.0, 100.0 });
+    if (fake::hook_fixture)
+    {
+        // Measured outlines and parent relationships of the user's real Creo 8 template.
+        data.views = {
+            {3, 1, (87.719+379.576)/2, (633.922+642.255)/2, 379.576-87.719, 642.255-633.922, .1, 1, 1, PRO_VIEW_GENERAL, 0},
+            {4, 1, (87.719+379.576)/2, (450.388+593.245)/2, 379.576-87.719, 593.245-450.388, .1, 1, 1, PRO_VIEW_PROJECTION, 3},
+            {5, 1, (103.434+221.973)/2, (195.092+278.425)/2, 221.973-103.434, 278.425-195.092, 1, 1, 1, PRO_VIEW_DETAIL, 3},
+            {6, 1, (268.633+407.398)/2, (191.265+274.598)/2, 407.398-268.633, 274.598-191.265, 1, 1, 1, PRO_VIEW_DETAIL, 3},
+            {7, 1, (520.870+830.668)/2, (446.774+596.225)/2, 830.668-520.870, 596.225-446.774, .1, 1, 1, PRO_VIEW_GENERAL, 0}
+        };
+    }
+    return fake::template_errors ? PRO_TK_DWGCREATE_ERRORS : PRO_TK_NO_ERROR;
+}
+ProError ProDrawingViewsCollect(ProDrawing drawing, ProView** views)
+{
+    fake::Api(); std::vector<ProView> values;
+    for (auto& view : fake::M(reinterpret_cast<ProMdl>(drawing)).views) values.push_back(reinterpret_cast<ProView>(&view));
+    fake::Array(values, views); return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingViewIdGet(ProDrawing, ProView view, int* id)
+{ fake::Api(); *id = fake::V(view).id; return PRO_TK_NO_ERROR; }
+ProError ProDrawingViewInit(ProDrawing drawing, int id, ProView* view)
+{
+    fake::Api(); if (fake::invalid_view_handle) return PRO_TK_BAD_INPUTS;
+    for (auto& item : fake::M(reinterpret_cast<ProMdl>(drawing)).views)
+        if (item.id == id) { *view = reinterpret_cast<ProView>(&item); return PRO_TK_NO_ERROR; }
+    return PRO_TK_BAD_INPUTS;
+}
+ProError ProDrawingViewSheetGet(ProDrawing, ProView view, int* sheet)
+{ fake::Api(); *sheet = fake::V(view).sheet; return PRO_TK_NO_ERROR; }
+ProError ProDrawingViewTypeGet(ProDrawing, ProView view, ProViewType* type)
+{ fake::Api(); *type = fake::V(view).type; return PRO_TK_NO_ERROR; }
+ProError ProDrawingViewParentGet(ProDrawing drawing, ProView view, ProView* parent)
+{
+    fake::Api(); *parent = nullptr;
+    if (fake::V(view).parent_id != 0)
+        return ProDrawingViewInit(drawing, fake::V(view).parent_id, parent);
+    return PRO_TK_E_NOT_FOUND;
+}
+ProError ProDrawingViewOutlineGet(ProDrawing drawing, ProView view, ProPoint3d outline[2])
+{
+    fake::Api(); if (fake::fail_outline) return PRO_TK_GENERAL_ERROR;
+    auto& data = fake::V(view);
+    double scale = data.scale;
+    if (data.type == PRO_VIEW_PROJECTION)
+        for (const auto& parent : fake::M(reinterpret_cast<ProMdl>(drawing)).views)
+            if (parent.id == data.parent_id) scale = parent.scale;
+    const double base_scale = fake::hook_fixture && data.type != PRO_VIEW_DETAIL ? .1 : 1;
+    const double width = data.width * data.geometry * scale / base_scale;
+    const double height = data.height * data.geometry_y * scale / base_scale;
+    outline[0][0] = data.x - width / 2; outline[1][0] = data.x + width / 2;
+    outline[0][1] = data.y - height / 2; outline[1][1] = data.y + height / 2;
+    outline[0][2] = outline[1][2] = 0;
+    if (fake::nan_outline) outline[0][0] = std::numeric_limits<double>::quiet_NaN();
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingViewScaleGet(ProDrawing, ProView view, double* scale)
+{ fake::Api(); *scale = fake::V(view).scale; return PRO_TK_NO_ERROR; }
+ProError ProDrawingViewScaleSet(ProDrawing drawing, ProView view, double scale)
+{ fake::Api(); fake::ActiveDrawing(drawing); CHECK(fake::M(reinterpret_cast<ProMdl>(drawing)).sheet == fake::V(view).sheet); fake::V(view).scale = scale; return PRO_TK_NO_ERROR; }
+ProError ProDrawingViewMove(ProDrawing drawing, ProView view, ProVector move)
+{
+    fake::Api(); fake::ActiveDrawing(drawing);
+    auto& current = fake::V(view);
+    if (current.type == PRO_VIEW_PROJECTION) CHECK(std::abs(move[0]) < 0.1);
+    current.x += move[0]; current.y += move[1];
+    for (auto& child : fake::M(reinterpret_cast<ProMdl>(drawing)).views)
+        if (child.parent_id == current.id && child.type == PRO_VIEW_PROJECTION) child.x += move[0];
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingCurrentSheetGet(ProDrawing drawing, int* sheet)
+{ fake::Api(); *sheet = fake::M(reinterpret_cast<ProMdl>(drawing)).sheet; return PRO_TK_NO_ERROR; }
+ProError ProDrawingCurrentSheetSet(ProDrawing drawing, int sheet)
+{ fake::Api(); fake::ActiveDrawing(drawing); fake::M(reinterpret_cast<ProMdl>(drawing)).sheet = sheet; return PRO_TK_NO_ERROR; }
+ProError ProDrawingSheetsCount(ProDrawing, int* count)
+{ fake::Api(); *count = fake::hook_fixture ? 1 : 2; return PRO_TK_NO_ERROR; }
+ProError ProDwgSheetRegenerate(ProDrawing drawing, int sheet)
+{ fake::Api(); fake::ActiveDrawing(drawing); CHECK(fake::M(reinterpret_cast<ProMdl>(drawing)).sheet == sheet); ++fake::regen_count; return fake::fail_regen ? PRO_TK_GENERAL_ERROR : PRO_TK_NO_ERROR; }
+ProError ProDrawingSolidsCollect(ProDrawing drawing, ProSolid** solids)
+{ fake::Api(); fake::Array(fake::M(reinterpret_cast<ProMdl>(drawing)).solids, solids); return PRO_TK_NO_ERROR; }
+ProError ProDrawingSolidReplace(ProDrawing drawing, ProSolid from, ProSolid to, ProBoolean)
+{
+    fake::Api(); if (fake::fail_replace) return PRO_TK_GENERAL_ERROR;
+    auto& data = fake::M(reinterpret_cast<ProMdl>(drawing));
+    for (auto& solid : data.solids) if (solid == from) solid = to;
+    for (auto& view : data.views) { view.geometry = 0.5; view.geometry_y = 0.5; }
+    if (fake::hook_fixture)
+    {
+        double length = 0, height = 0;
+        CHECK(swscanf_s(fake::M(reinterpret_cast<ProMdl>(to)).name.c_str(),
+            L"HOOK_ON_%lf_%lf", &length, &height) == 2);
+        for (auto& view : data.views)
+        {
+            view.geometry = 1; view.geometry_y = 1;
+            if (view.id == 3 || view.id == 4) view.geometry = (length + 26) / 1226;
+            if (view.id == 4) view.geometry_y = height / 600;
+            if (view.id == 7)
+            {
+                view.geometry = (length + 101.15) / 1301.15;
+                view.geometry_y = (height + 27.7) / 627.7;
+            }
+        }
+    }
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingCurrentsolidSet(ProDrawing, ProSolid) { fake::Api(); return PRO_TK_NO_ERROR; }
+ProError ProDwgcreateErrsCountGet(ProDwgcreateErrs, int* count) { *count = 0; return PRO_TK_NO_ERROR; }
+ProError ProDwgcreateErrsFree(ProDwgcreateErrs*) { return PRO_TK_NO_ERROR; }
+ProError ProDwgcreateErrObjNameGet(ProDrawing, ProDwgcreateErrs, int, ProName) { return PRO_TK_GENERAL_ERROR; }
+ProError ProDwgcreateErrTypeGet(ProDwgcreateErrs, int, ProDwgcreateErrType*) { return PRO_TK_GENERAL_ERROR; }
+ProError ProMdlToModelitem(ProMdl, ProModelitem*) { return PRO_TK_GENERAL_ERROR; }
+ProError ProParameterInit(ProModelitem*, ProName, ProParameter*) { return PRO_TK_GENERAL_ERROR; }
+ProError ProParameterValueGet(ProParameter*, ProParamvalue*) { return PRO_TK_GENERAL_ERROR; }
+ProError ProDimensionSymbolGet(ProDimension*, ProName) { return PRO_TK_GENERAL_ERROR; }
+ProError ProDimensionValueGet(ProDimension*, double*) { return PRO_TK_GENERAL_ERROR; }
+ProError ProSolidDimensionVisit(ProSolid, ProBoolean, ProDimensionVisitAction, ProDimensionFilterAction, ProAppData) { return PRO_TK_GENERAL_ERROR; }
+int ProTKPrintf(const char*, ...) { fake::Api(); return 0; }
+ProError ProConfigoptSet(ProName, ProPath) { return PRO_TK_NO_ERROR; }
+ProError ProCmdActionAdd(char*, uiCmdCmdActFn, uiCmdPriority, uiCmdAccessFn, ProBoolean, ProBoolean, uiCmdCmdId*) { return PRO_TK_NO_ERROR; }
+ProError ProCmdCmdIdFind(char*, uiCmdCmdId*) { return PRO_TK_NO_ERROR; }
+ProError ProCmdDesignate(uiCmdCmdId, ProCmdItemLabel, ProCmdLineHelp, ProCmdDescription, ProFileName) { return PRO_TK_NO_ERROR; }
+ProError ProCmdIconSet(uiCmdCmdId, ProCmdItemIcon) { return PRO_TK_NO_ERROR; }
+ProError ProMenubarmenuPushbuttonAdd(ProMenuItemName, ProMenuItemName, ProMenuItemLabel, ProMenuLineHelp, ProMenuItemName, ProBoolean, uiCmdCmdId, ProFileName) { return PRO_TK_NO_ERROR; }
+
+int main()
+{
+    try
+    {
+        CreateDirectoryW(L"x64\\Tests\\runtime", nullptr);
+        CreateDirectoryW(L"x64\\Tests\\runtime\\config", nullptr);
+        FILE* config = nullptr;
+        CHECK(_wfopen_s(&config, L"x64\\Tests\\runtime\\config\\panel_drawings.cfg", L"w") == 0);
+        fputs("TEMPLATE TEST_TEMPLATE\nFLAT_SUFFIX _FLAT\n", config);
+        fclose(config);
+        fake::Reset(5);
+        fake::hook_fixture = true;
+        fake::M(fake::generic).name = L"HOOK_ON_1200_600";
+        fake::M(fake::generic_flat).name = L"HOOK_ON_1200_600_FLAT";
+        fake::names = {L"HOOK_ON_600_300", L"HOOK_ON_600_600", L"HOOK_ON_2200_1600", L"HOOK_ON_4500_3000", L"HOOK_ON_1000_500"};
+        fake::Run();
+        CHECK(fake::saved.size() == 5);
+        CHECK(fake::max_drawings == 1);
+        CHECK(fake::max_windows == 2);
+        CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_600_300") - 0.2) < 1e-8);
+        CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_600_600") - 0.1) < 1e-8);
+        CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_4500_3000") - 0.025) < 1e-8);
+        puts("PASS real-template regression: all 5 sizes saved with clearances and projection alignment");
+
+        fake::Reset(0);
+        fake::hook_fixture = true;
+        fake::M(fake::generic).name = L"HOOK_ON_1200_600";
+        fake::M(fake::generic_flat).name = L"HOOK_ON_1200_600_FLAT";
+        for (int width : {300, 600, 1000, 2200, 4500})
+            for (int height : {300, 600, 1000, 2200, 4500})
+                fake::names.push_back(L"HOOK_ON_" + std::to_wstring(width) + L"_" + std::to_wstring(height));
+        fake::Run();
+        CHECK(fake::saved.size() == 25);
+        CHECK(fake::max_models == 5);
+        puts("PASS 25 wide/tall/square sizes on the measured template; bounded session size");
+        fake::Reset(100);
+        fake::nested_command = true;
+        fake::Run();
+        CHECK(fake::saved.size() == 100);
+        CHECK(fake::max_drawings == 1);
+        CHECK(fake::max_windows == 2);
+        CHECK(fake::max_models == 5); // Generic + generic flat + one instance pair + one drawing.
+        CHECK(fake::LoadedDrawings() == 0);
+        CHECK(fake::windows.size() == 1);
+        CHECK(fake::retrieve_count == 200);
+        CHECK(fake::regen_count == 600); // 3 stages/sheet, independent of 4 root controllers.
+        for (const auto& model : fake::models)
+            CHECK(!model->loaded || model.get() == reinterpret_cast<fake::Model*>(fake::generic) ||
+                model.get() == reinterpret_cast<fake::Model*>(fake::generic_flat));
+        puts("PASS 100 instances, 2 sheets, 4 roots: bounded drawings/windows, cleanup, batching, re-entry");
+
+        fake::Reset(2);
+        const ProMdl normal = fake::Add(L"PANEL_2", PRO_MDL_PART);
+        const ProMdl flat = fake::Add(L"PANEL_2_FLAT", PRO_MDL_PART);
+        const ProMdl existing = fake::Add(L"PANEL_1", PRO_MDL_DRAWING);
+        fake::Run();
+        CHECK(fake::saved.size() == 1);
+        CHECK(fake::retrieve_count == 0);
+        CHECK(fake::M(normal).loaded && fake::M(flat).loaded && fake::M(existing).loaded);
+        puts("PASS pre-existing drawing and instances preserved; no redundant retrieval");
+
+        fake::Reset(3);
+        fake::absent_flat = L"PANEL_2_FLAT";
+        fake::Run();
+        CHECK(fake::saved.size() == 2);
+        CHECK(fake::retrieve_count == 4);
+        puts("PASS missing flat skipped before retrieval, later instances continue");
+
+        for (bool* failure : { &fake::fail_save, &fake::fail_regen, &fake::fail_replace,
+                &fake::template_errors, &fake::fail_outline, &fake::invalid_view_handle, &fake::nan_outline })
+        {
+            fake::Reset(25); *failure = true; fake::Run();
+            CHECK(fake::saved.empty()); CHECK(fake::LoadedDrawings() == 1);
+            CHECK(fake::retrieve_count == 2);
+        }
+        puts("PASS save/regen/replace/template/outline/handle/NaN errors retain drawing and stop queue");
+
+        fake::Reset(25); fake::fail_erase = true; fake::Run();
+        CHECK(fake::saved.size() == 1); CHECK(fake::LoadedDrawings() == 1);
+        CHECK(fake::retrieve_count == 2);
+        puts("PASS failed cleanup stops before loading next instance");
+
+        fake::Reset(25); fake::fail_schedule = true; fake::Run();
+        CHECK(fake::models.size() == 2);
+        fake::Reset(25); fake::fail_activate = true; fake::Run();
+        CHECK(fake::saved.empty()); CHECK(fake::LoadedDrawings() == 1);
+        puts("PASS callback registration and window activation failures");
+
+        fake::Reset(25); RunPanelDrawings(nullptr, nullptr, nullptr);
+        fake::working_directory = L"C:\\changed";
+        fake::Pump(); CHECK(fake::retrieve_count == 0);
+        puts("PASS changing working directory stops batch before writes");
+
+        fake::Reset(25); RunPanelDrawings(nullptr, nullptr, nullptr);
+        user_terminate(); CHECK(!fake::pending_action); CHECK(!g_batch);
+        puts("PASS unload removes queued callback");
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        fprintf(stderr, "FAIL: %s\n", error.what());
+        return 1;
+    }
+}
