@@ -1,6 +1,6 @@
 NAME       panel_drawings
 STARTUP    dll
-EXEC_FILE  C:\path\to\hook_on_plagin\x64\Release\panel_drawings.dll
+EXEC_FILE  C:\path\to\hook_on_plagin\bin\creo8\panel_drawings.dll
 TEXT_DIR   C:\path\to\hook_on_plagin
 FAIL_TOL   TRUE
 ALLOW_STOP TRUE

@@ -9,6 +9,7 @@
 #include <ProFamtable.h>
 #include <ProMdl.h>
 #include <ProMenuBar.h>
+#include <ProMessage.h>
 #include <ProModelitem.h>
 #include <ProParameter.h>
 #include <ProSheetmetal.h>
@@ -16,12 +17,19 @@
 #include <ProTKRunTime.h>
 #include <ProUICmd.h>
 #include <ProUIDialog.h>
+#include <ProUIList.h>
+#include <ProUILabel.h>
+#include <ProUILayout.h>
+#include <ProUIMessage.h>
+#include <ProUIPushbutton.h>
 #include <ProUtil.h>
 #include <ProWindows.h>
 
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <climits>
+#include <cstring>
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
@@ -120,6 +128,7 @@ struct DrawingBatch
 };
 
 std::unique_ptr<DrawingBatch> g_batch;
+bool g_command_running = false;
 
 constexpr double kOutlineTolerance = 0.1;
 constexpr double kViewFitInset = 0.95;
@@ -1554,9 +1563,287 @@ ProError CollectInstanceName(ProFaminstance* instance, ProError status, ProAppDa
     catch (...) { return PRO_TK_GENERAL_ERROR; }
 }
 
+char kSelectionDialog[] = "panel_drawings_select";
+char kInstanceList[] = "instances";
+char kCreateButton[] = "create";
+char kSelectionCount[] = "selection_count";
+char kSelectionButtons[] = "selection_buttons";
+
+struct InstanceSelection
+{
+    const std::vector<std::wstring>* candidates = nullptr;
+    std::vector<std::string> ids;
+    std::vector<char*> id_pointers;
+    std::vector<std::wstring> selected;
+    std::wstring count_prefix;
+    FILE* log = nullptr;
+    bool accepted = false;
+    bool failed = false;
+    bool closing = false;
+    bool updating = false;
+};
+
+// Callbacks consult this pointer instead of holding a borrowed stack address in
+// native UI data. Clear it before destroying the dialog, including on exceptions.
+InstanceSelection* g_active_selection = nullptr;
+
+std::wstring SelectionText(const char* key, const wchar_t* fallback)
+{
+    ProLine text = {};
+    ProCharLine message_name = {};
+    strncpy_s(message_name, key, _TRUNCATE);
+    if (ProMessageToBuffer(text, const_cast<wchar_t*>(kMessageFile), message_name) == PRO_TK_NO_ERROR)
+        return text;
+    return fallback;
+}
+
+void ShowSelectionError(ProError status, FILE* log)
+{
+    std::wstring title = SelectionText("PanelDrawingsSelectTitle", L"Select instances");
+    std::wstring message = SelectionText("PanelDrawingsSelectError",
+        L"Cannot open the instance selector. See panel_drawings.log.");
+    message += L"\nCode: " + std::to_wstring(status);
+    ProUIMessageButton* buttons = nullptr;
+    const ProError alloc_err = ProArrayAlloc(1, sizeof(ProUIMessageButton), 1,
+        reinterpret_cast<ProArray*>(&buttons));
+    ToolkitArrayGuard button_guard(reinterpret_cast<ProArray>(buttons));
+    if (alloc_err != PRO_TK_NO_ERROR || buttons == nullptr) return;
+    buttons[0] = PRO_UI_MESSAGE_OK;
+    ProUIMessageButton choice = PRO_UI_MESSAGE_OK;
+    const ProError display_err = ProUIMessageDialogDisplay(PROUIMESSAGE_ERROR, title.data(),
+        message.data(), buttons, PRO_UI_MESSAGE_OK, &choice);
+    Log(log, "SELECTION_ERROR notification status=%d\n", display_err);
+}
+
+bool SelectionUiCheck(ProError status, const char* operation, FILE* log)
+{
+    if (status == PRO_TK_NO_ERROR) return true;
+    Log(log, "SELECTION_ERROR operation=%s status=%d\n", operation, status);
+    ShowSelectionError(status, log);
+    return false;
+}
+
+ProUIGridopts SelectionGrid(int row, int column, bool stretch_vertically)
+{
+    ProUIGridopts grid;
+    PRO_UI_GRIDOPTS_DEFAULT(grid);
+    grid.row = row;
+    grid.column = column;
+    grid.vert_resize = stretch_vertically ? PRO_B_TRUE : PRO_B_FALSE;
+    grid.top_offset = 6;
+    grid.bottom_offset = 6;
+    grid.left_offset = 8;
+    grid.right_offset = 8;
+    return grid;
+}
+
+bool BuildInstanceDialog(FILE* log)
+{
+    // Build the grid and widgets directly. No resource file search or parsing is
+    // required; resource-backed creation failed in the user's Creo 8 session.
+    ProUIGridopts grid = SelectionGrid(0, 0, false);
+    if (!SelectionUiCheck(ProUIDialogLabelAdd(kSelectionDialog, "instruction", &grid), "add instruction", log)) return false;
+    grid = SelectionGrid(1, 0, true);
+    if (!SelectionUiCheck(ProUIDialogListAdd(kSelectionDialog, kInstanceList, &grid), "add instance list", log)) return false;
+    grid = SelectionGrid(2, 0, false);
+    if (!SelectionUiCheck(ProUIDialogLabelAdd(kSelectionDialog, kSelectionCount, &grid), "add selection count", log)) return false;
+    grid = SelectionGrid(3, 0, false);
+    if (!SelectionUiCheck(ProUIDialogLayoutAdd(kSelectionDialog, kSelectionButtons, &grid), "add buttons layout", log)) return false;
+    int column = 0;
+    for (const char* name : {"select_all", "select_none", "create", "cancel"})
+    {
+        grid = SelectionGrid(0, column++, false);
+        if (!SelectionUiCheck(ProUILayoutPushbuttonAdd(kSelectionDialog, kSelectionButtons,
+                const_cast<char*>(name), &grid), name, log)) return false;
+    }
+    return SelectionUiCheck(ProUIListMincolumnsSet(kSelectionDialog, kInstanceList, 42), "list width", log) &&
+        SelectionUiCheck(ProUIListMinrowsSet(kSelectionDialog, kInstanceList, 6), "list minimum rows", log) &&
+        SelectionUiCheck(ProUIListVisiblerowsSet(kSelectionDialog, kInstanceList, 12), "list visible rows", log);
+}
+
+ProError ReadInstanceSelection(InstanceSelection& state)
+{
+    state.selected.clear();
+    // A check-list's checked state is separate from row highlighting/selection.
+    // Read the checkboxes, keeping family-table order regardless of click order.
+    for (size_t i = 0; i < state.id_pointers.size(); ++i)
+    {
+        ProUIMixedState checked = PROUI_UNSET;
+        const ProError err = ProUIListStateGet(kSelectionDialog, kInstanceList, state.id_pointers[i], &checked);
+        if (err != PRO_TK_NO_ERROR) return err;
+        if (checked == PROUI_SET) state.selected.push_back((*state.candidates)[i]);
+        else if (checked != PROUI_UNSET) return PRO_TK_GENERAL_ERROR;
+    }
+    return PRO_TK_NO_ERROR;
+}
+
+ProError SetAllInstanceChecks(InstanceSelection& state, ProUIMixedState value)
+{
+    for (char* id : state.id_pointers)
+    {
+        const ProError err = ProUIListStateSet(kSelectionDialog, kInstanceList, id, value);
+        if (err != PRO_TK_NO_ERROR) return err;
+    }
+    return PRO_TK_NO_ERROR;
+}
+
+ProError UpdateSelectionDisplay(InstanceSelection& state)
+{
+    const ProError err = ReadInstanceSelection(state);
+    if (err != PRO_TK_NO_ERROR) return err;
+    std::wstring count = state.count_prefix + L" " + std::to_wstring(state.selected.size()) +
+        L" / " + std::to_wstring(state.candidates->size());
+    const ProError label_err = ProUILabelTextSet(kSelectionDialog, kSelectionCount, count.data());
+    if (label_err != PRO_TK_NO_ERROR) return label_err;
+    return state.selected.empty() ? ProUIPushbuttonDisable(kSelectionDialog, kCreateButton) :
+        ProUIPushbuttonEnable(kSelectionDialog, kCreateButton);
+}
+
+void ExitInstanceSelection(bool accept)
+{
+    if (g_active_selection == nullptr || g_active_selection->closing) return;
+    InstanceSelection& state = *g_active_selection;
+    state.closing = true; // ProUIDialogExit can also invoke the close callback.
+    const ProError err = ProUIDialogExit(kSelectionDialog, accept ? 1 : 0);
+    state.accepted = accept && err == PRO_TK_NO_ERROR && !state.failed;
+    if (err != PRO_TK_NO_ERROR)
+    {
+        state.closing = false;
+        state.failed = true;
+        Log(state.log, "SELECTION_ERROR exit status=%d\n", err);
+    }
+}
+
+void CancelInstanceSelection(char*, char*, ProAppData)
+{
+    ExitInstanceSelection(false);
+}
+
+void InstanceSelectionAction(char*, char* component, ProAppData)
+{
+    if (g_active_selection == nullptr || component == nullptr) return;
+    InstanceSelection& state = *g_active_selection;
+    if (state.closing || state.updating) return;
+    state.updating = true;
+    try
+    {
+        ProError err = PRO_TK_NO_ERROR;
+        if (std::strcmp(component, "select_all") == 0)
+            err = SetAllInstanceChecks(state, PROUI_SET);
+        else if (std::strcmp(component, "select_none") == 0)
+            err = SetAllInstanceChecks(state, PROUI_UNSET);
+        if (err == PRO_TK_NO_ERROR) err = UpdateSelectionDisplay(state);
+        if (err != PRO_TK_NO_ERROR)
+        {
+            state.failed = true;
+            Log(state.log, "SELECTION_ERROR component=%s status=%d\n", component, err);
+            ExitInstanceSelection(false);
+        }
+        else if (std::strcmp(component, kCreateButton) == 0 && !state.selected.empty())
+            ExitInstanceSelection(true);
+    }
+    catch (...)
+    {
+        state.failed = true;
+        Log(state.log, "SELECTION_ERROR C++ exception\n");
+        ExitInstanceSelection(false);
+    }
+    state.updating = false;
+}
+
+bool ChooseInstances(const std::vector<std::wstring>& candidates, std::vector<std::wstring>* chosen, FILE* log)
+{
+    if (candidates.empty() || candidates.size() > INT_MAX || chosen == nullptr) return false;
+    InstanceSelection state;
+    state.candidates = &candidates;
+    state.log = log;
+    state.count_prefix = SelectionText("PanelDrawingsSelected", L"Selected:");
+    state.ids.reserve(candidates.size());
+    state.id_pointers.reserve(candidates.size());
+    std::vector<wchar_t*> labels;
+    labels.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i)
+    {
+        state.ids.push_back("instance_" + std::to_string(i));
+        labels.push_back(const_cast<wchar_t*>(candidates[i].c_str()));
+    }
+    for (std::string& id : state.ids) state.id_pointers.push_back(id.data());
+
+    const ProError create_err = ProUIDialogCreate(kSelectionDialog, nullptr);
+    if (create_err != PRO_TK_NO_ERROR)
+    {
+        Log(log, "SELECTION_ERROR create dialog status=%d\n", create_err);
+        ShowSelectionError(create_err, log);
+        return false;
+    }
+    struct DialogScope
+    {
+        bool created = true;
+        ~DialogScope()
+        {
+            g_active_selection = nullptr;
+            if (created) ProUIDialogDestroy(kSelectionDialog);
+        }
+    } dialog_scope;
+    g_active_selection = &state;
+    const auto check = [log](ProError err, const char* operation) {
+        return SelectionUiCheck(err, operation, log);
+    };
+    if (!BuildInstanceDialog(log)) return false;
+    std::wstring title = SelectionText("PanelDrawingsSelectTitle", L"Select instances");
+    std::wstring hint = SelectionText("PanelDrawingsSelectHint", L"Check the instances to draw. Matching flat models are included automatically.");
+    if (!check(ProUIDialogTitleSet(kSelectionDialog, title.data()), "set title") ||
+        !check(ProUILabelTextSet(kSelectionDialog, "instruction", hint.data()), "set instruction") ||
+        !check(ProUIDialogDialogstyleSet(kSelectionDialog, PROUIDIALOGSTYLE_APPLICATION_MODAL), "set modality") ||
+        !check(ProUIListListtypeSet(kSelectionDialog, kInstanceList, PROUILISTTYPE_CHECk), "set check list type") ||
+        !check(ProUIListSelectionpolicySet(kSelectionDialog, kInstanceList, PROUISELPOLICY_MULTIPLE), "set selection policy") ||
+        !check(ProUIListNamesSet(kSelectionDialog, kInstanceList, static_cast<int>(candidates.size()), state.id_pointers.data()), "set names") ||
+        !check(ProUIListLabelsSet(kSelectionDialog, kInstanceList, static_cast<int>(candidates.size()), labels.data()), "set labels") ||
+        !check(SetAllInstanceChecks(state, PROUI_UNSET), "clear checks")) return false;
+
+    struct Button { const char* name; const char* key; const wchar_t* fallback; };
+    for (const Button& button : {
+        Button{"select_all", "PanelDrawingsSelectAll", L"Select all"},
+        Button{"select_none", "PanelDrawingsSelectNone", L"Clear selection"},
+        Button{"create", "PanelDrawingsStartSelected", L"Create drawings"},
+        Button{"cancel", "PanelDrawingsCancel", L"Cancel"}})
+    {
+        std::wstring label = SelectionText(button.key, button.fallback);
+        if (!check(ProUIPushbuttonTextSet(kSelectionDialog, const_cast<char*>(button.name), label.data()), "set button label") ||
+            !check(ProUIPushbuttonActivateActionSet(kSelectionDialog, const_cast<char*>(button.name),
+                std::strcmp(button.name, "cancel") == 0 ? CancelInstanceSelection : InstanceSelectionAction, nullptr), "set button callback")) return false;
+    }
+    if (!check(ProUIListSelectActionSet(kSelectionDialog, kInstanceList, InstanceSelectionAction, nullptr), "set list callback") ||
+        !check(ProUIListActivateActionSet(kSelectionDialog, kInstanceList, InstanceSelectionAction, nullptr), "set list activation callback") ||
+        !check(ProUIDialogCloseActionSet(kSelectionDialog, CancelInstanceSelection, nullptr), "set close callback") ||
+        !check(ProUIDialogDefaultbuttonSet(kSelectionDialog, kCreateButton), "set default button") ||
+        !check(UpdateSelectionDisplay(state), "initialize checked count")) return false;
+
+    Log(log, "SELECTION_OPEN ui=programmatic_checklist_v2 available=%zu\n", candidates.size());
+    int choice = 0;
+    const ProError activate_err = ProUIDialogActivate(kSelectionDialog, &choice);
+    g_active_selection = nullptr;
+    const ProError destroy_err = ProUIDialogDestroy(kSelectionDialog);
+    dialog_scope.created = false;
+    if (state.failed) ShowSelectionError(PRO_TK_GENERAL_ERROR, log);
+    if (!check(activate_err, "activate dialog") || !check(destroy_err, "destroy dialog") || choice != 1 || !state.accepted || state.failed || state.selected.empty())
+    {
+        Log(log, "SELECTION_CANCELLED\n");
+        return false;
+    }
+    *chosen = std::move(state.selected);
+    Log(log, "SELECTION_CONFIRMED selected=%zu available=%zu\n", chosen->size(), candidates.size());
+    return true;
+}
+
 int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
 {
-    if (g_batch) return 0;
+    if (g_batch || g_command_running) return 0;
+    struct CommandScope
+    {
+        CommandScope() { g_command_running = true; }
+        ~CommandScope() { g_command_running = false; }
+    } command_scope;
     try
     {
         auto batch = std::make_unique<DrawingBatch>();
@@ -1594,6 +1881,15 @@ int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
             ProTKPrintf("Panel drawings: cannot read family table; see panel_drawings.log\n");
             return 0;
         }
+        if (batch->names.empty())
+        {
+            ProTKPrintf("Panel drawings: no normal instances in the family table\n");
+            return 0;
+        }
+        std::vector<std::wstring> chosen;
+        if (!ChooseInstances(batch->names, &chosen, batch->log)) return 0;
+        batch->names = std::move(chosen);
+        batch->started = Clock::now(); // Exclude time spent choosing instances.
         Log(batch->log, "\nBATCH_BEGIN algorithm=%s generic=%S count=%zu directory=%S\n",
             kLayoutVersion, batch->generic_name.c_str(), batch->names.size(), directory);
         LogMemory(batch->log);
@@ -1610,7 +1906,7 @@ int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
 
 uiCmdAccessState AccessAvailable(uiCmdAccessMode)
 {
-    return g_batch ? ACCESS_UNAVAILABLE : ACCESS_AVAILABLE;
+    return g_batch || g_command_running ? ACCESS_UNAVAILABLE : ACCESS_AVAILABLE;
 }
 }
 
@@ -1637,6 +1933,7 @@ static int InitializePlugin(
     FILE* log = OpenLog();
     Log(log, "\n--- panel drawings initialize ---\n");
     Log(log, "layout_algorithm=%s\n", kLayoutVersion);
+    Log(log, "instance_selection=programmatic_checklist_v2\n");
     Log(log, "version=%s build=%s\n", version != nullptr ? version : "", build != nullptr ? build : "");
 
     wchar_t ribbon_save_option[] = L"tk_enable_ribbon_custom_save";

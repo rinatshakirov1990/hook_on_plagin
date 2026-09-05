@@ -6,3 +6,35 @@ PanelDrawingsHelp
 Create panel drawings from the active generic model
 #
 #
+PanelDrawingsSelectTitle
+Select instances
+#
+#
+PanelDrawingsSelectHint
+Check the instances to draw. Matching flat models are included automatically.
+#
+#
+PanelDrawingsSelected
+Selected:
+#
+#
+PanelDrawingsSelectAll
+Select all
+#
+#
+PanelDrawingsSelectNone
+Clear selection
+#
+#
+PanelDrawingsStartSelected
+Create drawings
+#
+#
+PanelDrawingsCancel
+Cancel
+#
+#
+PanelDrawingsSelectError
+Cannot open the instance selector. See panel_drawings.log.
+#
+#

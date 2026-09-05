@@ -2,6 +2,58 @@
 
 Target: Creo Parametric 8.0.12.0, Windows x64, Visual Studio 2019 v142.
 
+## Work-computer snapshot — 2026-09-06
+
+The current selector DLL is now included in Git at `bin/creo8/panel_drawings.dll`
+so a normal clone contains the executable plugin, not just its source. Its checksum
+and normalized source hash are in `bin/creo8/build-info.json`.
+`setup.bat` / `tools/setup_local.ps1` generates checkout-specific registration
+and a Creo 8 launcher. Setup was checked in fresh directories, including a path
+with spaces; existing ANSI configuration bytes were preserved and repeated setup
+did not duplicate the registration line. No Creo session is started by setup.
+The C++ plugin binary was preserved exactly from the prior successful build.
+
+## Instance selection update
+
+The first resource-backed selector failed in the user's native session at
+`ProUIDialogCreate`, returning `-1` before the dialog could open. It has been
+replaced with `programmatic_checklist_v2`: `ProUIDialogCreate(name, NULL)` followed
+by `ProUIDialogLabelAdd`, `ProUIDialogListAdd`, `ProUIDialogLayoutAdd` and
+`ProUILayoutPushbuttonAdd` with SDK-initialized `ProUIGridopts`. No `.res` lookup
+is required. UI failures now display a built-in Creo error message and log the
+specific failed operation.
+
+The native `selector_smoke` check ran in its own Creo 8 session without loading
+models or generating drawings. Empty-dialog creation, all widget additions,
+labels, sizing policies, modality, checkbox-list setup, names/labels, set/unset
+and readback of check states, destruction and session shutdown all returned 0.
+Final output: `NATIVE_UI_CHECK PASS`. The check does not simulate human clicks
+through an activated modal dialog; that interaction remains for the user to test.
+
+The command now opens a native application-modal check-list before creating the
+batch. It shows only normal instance names, provides select-all/clear/create/cancel
+actions, starts with no checks and displays a selected/available counter.
+The queue contains only checked instances in family-table order. Matching flat
+models remain automatic. Cancellation, an empty list or a UI/API error never falls
+back to processing the entire family. A command guard prevents modal re-entry.
+
+Checked states are read with `ProUIListStateGet` and updated with
+`ProUIListStateSet`, as required for `PROUILISTTYPE_CHECk` by the installed
+Creo 8 `ProUIList.h` and the local Toolkit guide's ListType section. Row
+highlighting is not treated as checkbox state. `ProUIDialogExit`/`Destroy`
+lifetime and close callbacks follow the local `ProUIDialog.h` contracts.
+
+Tests simulate choosing two non-adjacent rows in reverse click order, selecting
+all then clearing and choosing one, cancellation, window close, empty selection,
+empty families, nested commands and UI setup/state failures. They verify that no
+model retrieval or drawing creation happens while choosing or after cancellation.
+The existing layout, 25-aspect-ratio and 100-instance batch fixtures remain covered.
+These tests use the real SDK declarations with simulated UI callbacks. A regression
+case rejects all resource-backed dialog creation yet still creates the selector;
+component setup failures display an error and perform no model retrieval. The
+native construction check above supplements these tests. The five-drawing native
+confirmation below applies to the earlier release without the selection dialog.
+
 ## Verified working release
 
 The user confirmed that the updated plugin works correctly in Creo 8. The native

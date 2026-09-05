@@ -1,0 +1,13 @@
+﻿{
+    "target":  "Creo Parametric 8.0.12.0 / Windows x64",
+    "layout_algorithm":  "bounded_zones_v2",
+    "instance_selection":  "programmatic_checklist_v2",
+    "dll_sha256":  "E781DB8340CCFD51877EDFDF71588CC6B4DD20960249728191BDF27065F82977",
+    "source_file":  "src/panel_drawings.cpp",
+    "source_sha256_lf_utf8":  "FC43D74D92614A9500511AD2656E79B9813A744C6B6AEE0EA1F1C875A372291E",
+    "compiler":  "Visual Studio 2019 / v142",
+    "automated_tests":  "passed: selected subsets, cancellation, UI failures, 25 aspect ratios, 100 sequential instances",
+    "native_ui_construction":  "passed in Creo 8.0.12.0",
+    "native_interactive_subset_generation":  "not yet confirmed",
+    "snapshot_date":  "2026-09-06"
+}

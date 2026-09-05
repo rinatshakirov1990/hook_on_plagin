@@ -1,3 +1,9 @@
 @echo off
+setlocal DisableDelayedExpansion
 cd /d "%~dp0"
-start "" "C:\Program Files\PTC\Creo 8.0.12.0\Parametric\bin\parametric.exe" "C:\Program Files\PTC\Creo 8.0.12.0\Parametric\bin\parametric.psf"
+if not exist "%~dp0start_creo_local.bat" (
+    echo Run setup.bat first to configure this computer.
+    pause
+    exit /b 1
+)
+"%~dp0start_creo_local.bat"

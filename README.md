@@ -1,16 +1,33 @@
 # panel_drawings
 
-Creo 8 Pro/TOOLKIT DLL that creates one drawing for every non-flat instance of
-the active generic panel model.
+Creo 8 Pro/TOOLKIT DLL that creates one drawing for each selected non-flat
+instance of the active generic panel model.
 
 [Инструкция по использованию на русском](docs/USAGE_RU.md).
+
+## Clone and run on another computer
+
+The repository includes the current DLL in **`bin/creo8/panel_drawings.dll`**,
+including instance selection. A normal `git clone` downloads it along with the
+code, messages, test model, template and example drawings. Compilation is optional.
+
+```text
+git clone https://github.com/rinatshakirov1990/hook_on_plagin.git
+cd hook_on_plagin
+setup.bat
+```
+
+Setup prepares the paths for this checkout and detects Creo 8. Then use
+`start_creo_with_plugin.bat` or register the generated `protk.dat` in Creo 8.
+See [working-computer setup](docs/WORK_COMPUTER_RU.md) for custom installation
+paths and [HANDOFF.md](HANDOFF.md) for the current development state.
 
 Verified in Creo 8.0.12.0: five supplied instances processed successfully in
 26.544 seconds, with the user confirming the resulting drawings. The checked
 model, template and outputs are preserved in [examples/hook_on](examples/hook_on/README.md).
-The prebuilt working DLL is distributed with the GitHub release
-`creo8-bounded-zones-v2`; validation details and its checksum are in
-[docs/VALIDATION.md](docs/VALIDATION.md).
+That earlier verified DLL remains in the GitHub release `creo8-bounded-zones-v2`.
+The current bundled DLL adds the selector; its checksum and precise validation
+status are in [bin/creo8/build-info.json](bin/creo8/build-info.json).
 
 ## Required model and template setup
 
@@ -32,8 +49,23 @@ TEMPLATE MY_PANEL_TEMPLATE
 FLAT_SUFFIX _FLAT
 ```
 
-The plugin first collects only the names of non-flat rows. It processes one
-normal/flat pair at a time: create `<instance>.drw`, activate its window, replace
+The command opens a check-list of normal instances, initially unchecked. Choose
+individual instances or use **Select all**, then click **Create drawings**.
+**Clear selection** unchecks every row; **Cancel** or the window close button
+returns without retrieving models or creating drawings. Flat rows are hidden;
+the matching flat model is retrieved automatically for each chosen instance.
+The selected count is shown, and creation is disabled while it is zero.
+
+The selector creates its controls directly through the Creo 8 API; it does not
+load a `.res` file. Translated strings are in `text/russian/panel_drawings.txt`
+and `text/usascii/panel_drawings.txt`. Keep these message files with the DLL's
+registered `TEXT_DIR`. UI failures display an error and are logged with the failed
+operation. The published
+`creo8-bounded-zones-v2` release predates this selector.
+
+The plugin first collects only instance names, and starts work only after the
+choice is confirmed and the dialog is destroyed. It processes selected instances
+in family-table order, one normal/flat pair at a time: create `<instance>.drw`, activate its window, replace
 the two template models, fit the views, and save in the current Creo working
 directory. It then returns to the source model, closes and erases the generated
 drawing, and erases the two instances only if this job loaded them. Each erase
@@ -81,16 +113,17 @@ launch Creo or verify real geometry; see [validation notes](docs/VALIDATION.md).
 
 ## Register in Creo
 
-This local checkout has `protk.dat` and `config.pro` prepared for
-`C:\project_C++\plagin\hook_on_plagin`. They are ignored by Git; on another
-computer copy `protk.dat.sample` and `config.pro.sample` and update the paths.
+Run `setup.bat` after cloning to create `protk.dat` and `config.pro` for the
+current checkout. These generated local files are ignored by Git. For development,
+use `tools/setup_local.ps1 -UseLocalBuild` to load the newly compiled DLL from
+`x64/Release`; the default loads the bundled DLL from `bin/creo8`.
 `TEXT_DIR` must point to the repository root, the directory containing `text`
 and `config`. The DLL obtains this path with `ProToolkitApplTextPathGet` and reads
 `config\panel_drawings.cfg` and writes `panel_drawings.log` there.
 
 Register `protk.dat` using Creo 8's auxiliary applications dialog, or add the line
 from `config.pro` to the configuration read by Creo 8. `start_creo_with_plugin.bat`
-starts the installed Creo 8.0.12.0 from this directory. Before running the command,
+uses the locally generated launcher for the detected Creo 8 installation. Before running the command,
 set the real template name, open the generic model, and choose the drawing output
 working directory. The template must be available to Creo's model search.
 

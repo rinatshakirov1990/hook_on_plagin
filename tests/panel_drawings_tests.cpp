@@ -50,6 +50,22 @@ bool template_errors = false, fail_outline = false, nested_command = false;
 bool invalid_view_handle = false;
 bool nan_outline = false;
 bool hook_fixture = false;
+enum class SelectionMode { All, Subset, Cancel, Close, Empty, ClearThenSubset };
+SelectionMode selection_mode = SelectionMode::All;
+std::vector<size_t> picked_rows;
+std::vector<std::string> ui_ids;
+std::vector<std::wstring> ui_labels;
+std::map<std::string, ProUIMixedState> ui_checks;
+std::map<std::string, ProUIAction> ui_actions;
+std::map<std::string, std::string> ui_components;
+ProUIAction ui_close = nullptr;
+bool ui_created = false, ui_create_enabled = false, ui_exited = false;
+bool fail_ui_create = false, fail_ui_activate = false, fail_ui_read = false;
+bool fail_ui_set = false, mixed_ui_state = false, reenter_selector = false;
+bool fail_ui_on_click = false;
+bool fail_ui_component = false;
+int ui_resource_attempts = 0, ui_error_messages = 0;
+int ui_choice = 0, ui_open_count = 0, ui_destroy_count = 0;
 int max_drawings = 0, max_windows = 0, max_models = 0, retrieve_count = 0, regen_count = 0;
 std::wstring absent_flat;
 std::wstring working_directory = L"C:\\panel_drawings_contract_tests_unused";
@@ -113,6 +129,15 @@ void Reset(int count = 25)
     template_errors = fail_outline = nested_command = invalid_view_handle = false;
     nan_outline = false;
     hook_fixture = false;
+    selection_mode = SelectionMode::All;
+    picked_rows.clear(); ui_ids.clear(); ui_labels.clear(); ui_checks.clear(); ui_actions.clear(); ui_components.clear();
+    ui_close = nullptr;
+    ui_created = ui_create_enabled = ui_exited = false;
+    fail_ui_create = fail_ui_activate = fail_ui_read = fail_ui_set = mixed_ui_state = reenter_selector = false;
+    fail_ui_on_click = false;
+    fail_ui_component = false;
+    ui_resource_attempts = ui_error_messages = 0;
+    ui_choice = ui_open_count = ui_destroy_count = 0;
     max_drawings = max_windows = max_models = retrieve_count = regen_count = 0;
     absent_flat.clear();
     working_directory = L"C:\\panel_drawings_contract_tests_unused";
@@ -150,6 +175,9 @@ void Pump()
     ReturnToCreo();
     CHECK(!contract_failed);
     CHECK(!g_batch);
+    CHECK(!g_command_running);
+    CHECK(g_active_selection == nullptr);
+    CHECK(!ui_created);
     CHECK(arrays.empty());
 }
 void Run()
@@ -163,6 +191,11 @@ ProError ProArrayFree(ProArray* array)
 { fake::Api(); CHECK(fake::arrays.erase(*array) == 1); free(*array); *array = nullptr; return PRO_TK_NO_ERROR; }
 ProError ProArraySizeGet(ProArray array, int* size)
 { fake::Api(); *size = fake::arrays.at(array); return PRO_TK_NO_ERROR; }
+ProError ProArrayAlloc(int count, int size, int, ProArray* array)
+{
+    fake::Api(); *array = calloc(count, size); fake::arrays[*array] = count;
+    return PRO_TK_NO_ERROR;
+}
 ProError ProToolkitApplTextPathGet(ProPath path)
 { fake::Api(); wcscpy_s(path, PRO_PATH_SIZE, L"."); return PRO_TK_NO_ERROR; }
 ProError ProDirectoryCurrentGet(ProPath path)
@@ -249,6 +282,177 @@ ProError ProUIDialogAppActionSet(char*, ProUIAction action, ProAppData)
 { fake::Api(); if (fake::fail_schedule) return PRO_TK_GENERAL_ERROR; CHECK(!fake::pending_action); fake::pending_action = action; return PRO_TK_NO_ERROR; }
 ProError ProUIDialogAppActionRemove(char*, ProUIAction, ProAppData)
 { fake::Api(); fake::pending_action = nullptr; return PRO_TK_NO_ERROR; }
+ProError ProMessageToBuffer(ProLine, ProFileName, ProCharLine, ...) { return PRO_TK_E_NOT_FOUND; }
+ProError ProUIDialogCreate(char* dialog, char* resource)
+{
+    fake::Api();
+    CHECK(std::strcmp(dialog, "panel_drawings_select") == 0);
+    // Reproduce the user's actual failure: resource-based creation is unavailable.
+    if (resource != nullptr) { ++fake::ui_resource_attempts; return PRO_TK_GENERAL_ERROR; }
+    if (fake::fail_ui_create) return PRO_TK_GENERAL_ERROR;
+    CHECK(!fake::ui_created);
+    fake::ui_created = true; ++fake::ui_open_count;
+    return PRO_TK_NO_ERROR;
+}
+static ProError AddUiComponent(char* name, const char* type, ProUIGridopts* grid)
+{
+    fake::Api();
+    if (fake::fail_ui_component) return PRO_TK_GENERAL_ERROR;
+    CHECK(fake::ui_created && grid != nullptr);
+    CHECK(grid->row >= 0 && grid->column >= 0);
+    CHECK(grid->horz_cells == 1 && grid->vert_cells == 1);
+    CHECK(fake::ui_components.emplace(name, type).second);
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIDialogLabelAdd(char*, char* name, ProUIGridopts* grid)
+{ return AddUiComponent(name, PRO_UI_LABEL, grid); }
+ProError ProUIDialogListAdd(char*, char* name, ProUIGridopts* grid)
+{ return AddUiComponent(name, PRO_UI_LIST, grid); }
+ProError ProUIDialogLayoutAdd(char*, char* name, ProUIGridopts* grid)
+{ return AddUiComponent(name, PRO_UI_LAYOUT, grid); }
+ProError ProUILayoutPushbuttonAdd(char*, char* layout, char* name, ProUIGridopts* grid)
+{
+    CHECK(fake::ui_components.at(layout) == PRO_UI_LAYOUT);
+    return AddUiComponent(name, PRO_UI_PUSH_BUTTON, grid);
+}
+ProError ProUIListMincolumnsSet(char*, char* list, int columns)
+{ fake::Api(); CHECK(fake::ui_components.at(list) == PRO_UI_LIST && columns > 0); return PRO_TK_NO_ERROR; }
+ProError ProUIListMinrowsSet(char*, char* list, int rows)
+{ fake::Api(); CHECK(fake::ui_components.at(list) == PRO_UI_LIST && rows > 0); return PRO_TK_NO_ERROR; }
+ProError ProUIListVisiblerowsSet(char*, char* list, int rows)
+{ fake::Api(); CHECK(fake::ui_components.at(list) == PRO_UI_LIST && rows > 0); return PRO_TK_NO_ERROR; }
+ProError ProUIMessageDialogDisplay(ProUIMessageType type, wchar_t*, wchar_t* message,
+    ProUIMessageButton* buttons, ProUIMessageButton def, ProUIMessageButton* choice)
+{
+    fake::Api(); CHECK(type == PROUIMESSAGE_ERROR && message != nullptr);
+    CHECK(fake::arrays.at(buttons) == 1 && buttons[0] == PRO_UI_MESSAGE_OK);
+    CHECK(def == PRO_UI_MESSAGE_OK);
+    *choice = PRO_UI_MESSAGE_OK; ++fake::ui_error_messages;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIDialogDestroy(char*)
+{
+    fake::Api(); CHECK(fake::ui_created);
+    CHECK(g_active_selection == nullptr);
+    fake::ui_created = false; ++fake::ui_destroy_count;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIDialogExit(char* dialog, int choice)
+{
+    fake::Api(); CHECK(!fake::ui_exited);
+    fake::ui_choice = choice; fake::ui_exited = true;
+    // Creo may invoke the close callback while exiting: it must not cancel OK or recurse.
+    if (fake::ui_close) fake::ui_close(dialog, dialog, nullptr);
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIDialogTitleSet(char*, wchar_t*) { fake::Api(); return PRO_TK_NO_ERROR; }
+ProError ProUIDialogDialogstyleSet(char*, ProUIDialogStyle style)
+{ fake::Api(); CHECK(style == PROUIDIALOGSTYLE_APPLICATION_MODAL); return PRO_TK_NO_ERROR; }
+ProError ProUIDialogCloseActionSet(char*, ProUIAction action, ProAppData)
+{ fake::Api(); fake::ui_close = action; return PRO_TK_NO_ERROR; }
+ProError ProUIDialogDefaultbuttonSet(char*, char* button)
+{ fake::Api(); CHECK(std::strcmp(button, "create") == 0); return PRO_TK_NO_ERROR; }
+ProError ProUIListListtypeSet(char*, char*, ProUIListtype type)
+{ fake::Api(); CHECK(type == PROUILISTTYPE_CHECk); return PRO_TK_NO_ERROR; }
+ProError ProUIListSelectionpolicySet(char*, char*, ProUISelectionpolicy policy)
+{ fake::Api(); CHECK(policy == PROUISELPOLICY_MULTIPLE); return PRO_TK_NO_ERROR; }
+ProError ProUIListNamesSet(char*, char*, int count, char** names)
+{
+    fake::Api(); fake::ui_ids.clear();
+    for (int i = 0; i < count; ++i) fake::ui_ids.emplace_back(names[i]);
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIListLabelsSet(char*, char*, int count, wchar_t** labels)
+{
+    fake::Api(); CHECK(static_cast<size_t>(count) == fake::ui_ids.size());
+    for (int i = 0; i < count; ++i)
+    {
+        CHECK(!EndsWithName(labels[i], L"_FLAT"));
+        fake::ui_labels.emplace_back(labels[i]);
+    }
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIListStateSet(char* dialog, char* component, char* item, ProUIMixedState value)
+{
+    fake::Api(); if (fake::fail_ui_set) return PRO_TK_GENERAL_ERROR;
+    CHECK(std::find(fake::ui_ids.begin(), fake::ui_ids.end(), item) != fake::ui_ids.end());
+    fake::ui_checks[item] = value;
+    // Programmatic bulk changes can cause nested select notifications.
+    if (fake::ui_actions.count(component)) fake::ui_actions[component](dialog, component, nullptr);
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIListStateGet(char*, char*, char* item, ProUIMixedState* value)
+{
+    fake::Api(); if (fake::fail_ui_read) return PRO_TK_GENERAL_ERROR;
+    *value = fake::mixed_ui_state ? PROUI_MIXED : fake::ui_checks.at(item);
+    return PRO_TK_NO_ERROR;
+}
+ProError ProUIListSelectActionSet(char*, char* list, ProUIAction action, ProAppData)
+{ fake::Api(); fake::ui_actions[list] = action; return PRO_TK_NO_ERROR; }
+ProError ProUIListActivateActionSet(char*, char*, ProUIAction, ProAppData)
+{ fake::Api(); return PRO_TK_NO_ERROR; }
+ProError ProUIPushbuttonActivateActionSet(char*, char* button, ProUIAction action, ProAppData)
+{ fake::Api(); fake::ui_actions[button] = action; return PRO_TK_NO_ERROR; }
+ProError ProUIPushbuttonTextSet(char*, char*, wchar_t*) { fake::Api(); return PRO_TK_NO_ERROR; }
+ProError ProUILabelTextSet(char*, char* label, wchar_t*)
+{ fake::Api(); CHECK(fake::ui_components.at(label) == PRO_UI_LABEL); return PRO_TK_NO_ERROR; }
+ProError ProUIPushbuttonEnable(char*, char* component)
+{ fake::Api(); if (std::strcmp(component, "create") == 0) fake::ui_create_enabled = true; return PRO_TK_NO_ERROR; }
+ProError ProUIPushbuttonDisable(char*, char* component)
+{ fake::Api(); if (std::strcmp(component, "create") == 0) fake::ui_create_enabled = false; return PRO_TK_NO_ERROR; }
+ProError ProUIDialogActivate(char* dialog, int* choice)
+{
+    fake::Api();
+    CHECK(fake::retrieve_count == 0 && fake::saved.empty());
+    CHECK(!fake::ui_create_enabled);
+    CHECK(fake::ui_labels == fake::names);
+    CHECK(fake::ui_components.size() == 8);
+    for (const char* button : {"select_all", "select_none", "create", "cancel"})
+        CHECK(fake::ui_components.at(button) == PRO_UI_PUSH_BUTTON);
+    if (fake::fail_ui_activate) return PRO_TK_GENERAL_ERROR;
+    if (fake::reenter_selector)
+    {
+        CHECK(AccessAvailable(static_cast<uiCmdAccessMode>(0)) == ACCESS_UNAVAILABLE);
+        RunPanelDrawings(nullptr, nullptr, nullptr);
+        CHECK(fake::ui_open_count == 1);
+    }
+    const auto click = [dialog](const char* component) {
+        fake::ui_actions.at(component)(dialog, const_cast<char*>(component), nullptr);
+    };
+    if (fake::fail_ui_on_click)
+    {
+        fake::fail_ui_read = true;
+        click("select_all");
+        CHECK(fake::ui_exited && fake::ui_choice == 0);
+        CHECK(fake::retrieve_count == 0 && !fake::pending_action);
+        *choice = fake::ui_choice;
+        return PRO_TK_NO_ERROR;
+    }
+    switch (fake::selection_mode)
+    {
+    case fake::SelectionMode::All:
+        click("select_all"); CHECK(fake::ui_create_enabled); click("create"); break;
+    case fake::SelectionMode::ClearThenSubset:
+        click("select_all"); CHECK(fake::ui_create_enabled);
+        click("select_none"); CHECK(!fake::ui_create_enabled);
+        [[fallthrough]];
+    case fake::SelectionMode::Subset:
+        for (size_t row : fake::picked_rows) fake::ui_checks.at(fake::ui_ids.at(row)) = PROUI_SET;
+        click("instances"); CHECK(fake::ui_create_enabled); click("create"); break;
+    case fake::SelectionMode::Empty:
+        // Even if Enter invokes a disabled default action, zero checks never means "all".
+        click("create"); CHECK(!fake::ui_exited); CHECK(!fake::pending_action);
+        click("cancel"); break;
+    case fake::SelectionMode::Cancel:
+        click("cancel"); break;
+    case fake::SelectionMode::Close:
+        fake::ui_close(dialog, dialog, nullptr); break;
+    }
+    CHECK(fake::ui_exited);
+    CHECK(fake::retrieve_count == 0 && fake::saved.empty());
+    *choice = fake::ui_choice;
+    return PRO_TK_NO_ERROR;
+}
 ProError ProFamtableInit(ProMdl model, ProFamtable* table)
 { fake::Api(); CHECK(model == fake::generic); *table = {}; return PRO_TK_NO_ERROR; }
 ProError ProFamtableCheck(ProFamtable*) { fake::Api(); return PRO_TK_NO_ERROR; }
@@ -426,6 +630,45 @@ int main()
         CHECK(_wfopen_s(&config, L"x64\\Tests\\runtime\\config\\panel_drawings.cfg", L"w") == 0);
         fputs("TEMPLATE TEST_TEMPLATE\nFLAT_SUFFIX _FLAT\n", config);
         fclose(config);
+        fake::Reset(5);
+        fake::selection_mode = fake::SelectionMode::Subset;
+        fake::picked_rows = {3, 1};
+        fake::reenter_selector = true;
+        fake::Run();
+        CHECK(fake::saved == std::vector<std::wstring>({L"PANEL_2", L"PANEL_4"}));
+        CHECK(fake::retrieve_count == 4);
+        CHECK(fake::ui_open_count == 1 && fake::ui_destroy_count == 1);
+        CHECK(fake::ui_resource_attempts == 0);
+        puts("PASS selected subset only; family order, automatic flat pairs, modal re-entry guard");
+        puts("PASS programmatic dialog works when all resource-file loads fail");
+
+        fake::Reset(5);
+        fake::selection_mode = fake::SelectionMode::ClearThenSubset;
+        fake::picked_rows = {4};
+        fake::Run();
+        CHECK(fake::saved == std::vector<std::wstring>({L"PANEL_5"}));
+        CHECK(fake::retrieve_count == 2);
+        puts("PASS select all, clear selection, and create one checked instance");
+
+        for (auto mode : {fake::SelectionMode::Cancel, fake::SelectionMode::Close, fake::SelectionMode::Empty})
+        {
+            fake::Reset(5); fake::selection_mode = mode; fake::Run();
+            CHECK(fake::saved.empty() && fake::retrieve_count == 0);
+            CHECK(fake::ui_destroy_count == 1);
+        }
+        fake::Reset(0); fake::Run(); CHECK(fake::ui_open_count == 0);
+        puts("PASS cancel, window close, empty selection and empty family: no drawings or retrieval");
+
+        for (bool* failure : {&fake::fail_ui_create, &fake::fail_ui_activate, &fake::fail_ui_read,
+                &fake::fail_ui_set, &fake::mixed_ui_state, &fake::fail_ui_on_click, &fake::fail_ui_component})
+        {
+            fake::Reset(5); *failure = true; fake::Run();
+            CHECK(fake::saved.empty() && fake::retrieve_count == 0);
+            CHECK(fake::ui_open_count == fake::ui_destroy_count);
+            CHECK(fake::ui_error_messages > 0);
+        }
+        puts("PASS selector resource/API/state failures abort without falling back to all instances");
+
         fake::Reset(5);
         fake::hook_fixture = true;
         fake::M(fake::generic).name = L"HOOK_ON_1200_600";

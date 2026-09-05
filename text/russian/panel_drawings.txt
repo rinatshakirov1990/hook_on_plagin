@@ -6,3 +6,35 @@ PanelDrawingsHelp
 Создать чертежи экземпляров активной панели
 #
 #
+PanelDrawingsSelectTitle
+Выбор исполнений
+#
+#
+PanelDrawingsSelectHint
+Отметьте нужные исполнения. Развёртки будут выбраны автоматически.
+#
+#
+PanelDrawingsSelected
+Выбрано:
+#
+#
+PanelDrawingsSelectAll
+Выбрать все
+#
+#
+PanelDrawingsSelectNone
+Снять выбор
+#
+#
+PanelDrawingsStartSelected
+Создать чертежи
+#
+#
+PanelDrawingsCancel
+Отмена
+#
+#
+PanelDrawingsSelectError
+Не удалось открыть окно выбора. Подробности в panel_drawings.log.
+#
+#

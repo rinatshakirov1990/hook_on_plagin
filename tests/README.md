@@ -4,6 +4,17 @@
 These are deterministic contract tests compiled with the real Creo 8 headers.
 They do not start Creo. Coverage includes the measured five-view template,
 25 width/height combinations, 100 sequential instances and injected API failures.
+The UI simulation also checks selected subsets, checkbox state independent of
+row highlighting, all/clear actions, cancellation, empty choices, dialog setup
+failures and re-entry while the native modal dialog would be open.
+
+`selector_smoke.vcxproj` builds a separate native construction check. Run its
+executable with the full path to `native_launchers/start_graphics.cmd`, using the
+Creo 8 runtime environment (`PRO_COMM_MSG_EXE` and the runtime library PATH).
+It starts its own Creo session, creates a resource-free dialog, adds the selector's
+widgets and checks the checkbox state API, then destroys the dialog and ends its
+session. It loads no model and creates no drawing. Results are written to stdout.
+This native check has passed in Creo 8.0.12.0.
 
 `creo_probe.cpp` is a separate native diagnostic client preserved from development.
 It targets the original workstation paths under

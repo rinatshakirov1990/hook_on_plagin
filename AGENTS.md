@@ -2,11 +2,20 @@
 
 Проект: плагин Creo Toolkit на C++.
 
+При продолжении работы сначала прочитай [HANDOFF.md](HANDOFF.md), если файл
+существует: там текущее состояние, результаты проверок и следующий шаг.
+
 Мои пути для Creo 8:
 C:\Program Files\PTC\Creo 8.0.12.0\Common Files\protoolkit
 
+После клонирования на другой компьютер: `setup.bat` или `tools/setup_local.ps1`
+подготавливает местные пути. Готовая DLL хранится в Git в `bin/creo8`;
+для работы над кодом после сборки используйте `tools/setup_local.ps1 -UseLocalBuild`.
+
 Документация:
 - Локальные PDF: C:\project_C++\plagin\dox (tkuse.pdf — руководство 8.0.12.0).
+  Если этой папки на новом компьютере нет, используйте `tkuse.pdf` и `includes`
+  из установленного Creo 8 (`Common Files\protoolkit`).
 - Ссылка на API: C:\project_C++\plagin\dox\api.txt. Сейчас она ведёт на справку 11.0;
   для этого плагина проверяй доступность и контракты API по установленному SDK Creo 8.
 

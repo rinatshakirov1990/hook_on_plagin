@@ -4,6 +4,7 @@ Debug/
 Release/
 *.obj
 *.dll
+!bin/creo8/panel_drawings.dll
 *.pdb
 *.lib
 *.exp
@@ -17,9 +18,10 @@ Release/
 *.suo
 
 # Local Creo/runtime files
-HANDOFF.md
 config.pro
 protk.dat
+start_creo_local.bat
+*.local-backup-*
 *.log
 trail.txt.*
 
