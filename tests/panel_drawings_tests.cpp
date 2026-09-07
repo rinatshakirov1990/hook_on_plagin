@@ -31,6 +31,7 @@ struct Model
     int sheet = 1;
     std::vector<View> views;
     std::vector<ProSolid> solids;
+    bool laser_drawing = false;
 };
 std::vector<std::unique_ptr<Model>> models;
 std::map<int, ProMdl> windows;
@@ -38,8 +39,11 @@ std::map<void*, int> arrays;
 std::vector<std::wstring> names;
 std::vector<std::wstring> saved;
 std::vector<std::wstring> pdf_exports;
+std::vector<std::wstring> dxf_exports;
+std::vector<std::wstring> dxf_flat_models;
 std::map<std::wstring, double> saved_root_scales;
 ProMdl generic = nullptr, generic_flat = nullptr;
+ProMdl last_regenerated_model = nullptr;
 int active_window = 1, next_window = 2, activate_on_return = -1;
 ProMdl erase_on_return = nullptr;
 ProUIAction pending_action = nullptr;
@@ -48,6 +52,7 @@ bool requires_yield = false;
 bool contract_failed = false;
 bool fail_save = false, fail_regen = false, fail_replace = false;
 bool fail_pdf_options = false, fail_pdf_export = false, cancel_pdf_directory = false;
+bool fail_dxf_template = false, fail_dxf_export = false;
 bool fail_activate = false, fail_schedule = false, fail_erase = false;
 bool template_errors = false, fail_outline = false, nested_command = false;
 bool invalid_view_handle = false;
@@ -127,12 +132,15 @@ void Reset(int count = 25)
 {
     g_batch.reset();
     CHECK(arrays.empty());
-    models.clear(); windows.clear(); names.clear(); saved.clear(); pdf_exports.clear(); saved_root_scales.clear();
+    models.clear(); windows.clear(); names.clear(); saved.clear(); pdf_exports.clear();
+    dxf_exports.clear(); dxf_flat_models.clear(); saved_root_scales.clear();
     active_window = 1; next_window = 2; activate_on_return = -1;
+    last_regenerated_model = nullptr;
     erase_on_return = nullptr; pending_action = nullptr; dialog_pending_action = nullptr;
     requires_yield = contract_failed = false;
     fail_save = fail_regen = fail_replace = fail_activate = fail_schedule = fail_erase = false;
     fail_pdf_options = fail_pdf_export = cancel_pdf_directory = false;
+    fail_dxf_template = fail_dxf_export = false;
     template_errors = fail_outline = nested_command = invalid_view_handle = false;
     nan_outline = false;
     hook_fixture = false;
@@ -323,6 +331,24 @@ ProError ProPDFExport(ProMdl model, ProPath output_file, ProPDFOptions options)
     CHECK(SameName(output_file, expected));
     if (fake::fail_pdf_export) return PRO_TK_CANT_WRITE;
     fake::pdf_exports.emplace_back(output_file);
+    return PRO_TK_NO_ERROR;
+}
+ProError Pro2dExport(ProImportExportFile format, ProPath output_file,
+    ProMdl model, Pro2dExportdata data)
+{
+    fake::Api();
+    CHECK(format == PRO_DXF_FILE && data == nullptr);
+    fake::ActiveDrawing(reinterpret_cast<ProDrawing>(model));
+    auto& drawing = fake::M(model);
+    CHECK(drawing.laser_drawing && drawing.solids.size() == 1);
+    CHECK(fake::last_regenerated_model == model);
+    const std::wstring flat_name = fake::M(reinterpret_cast<ProMdl>(drawing.solids[0])).name;
+    CHECK(EndsWithName(flat_name, L"_FLAT"));
+    const std::wstring normal_name = flat_name.substr(0, flat_name.size() - 5);
+    const std::wstring expected = fake::pdf_directory + L"\\" + normal_name + L".dxf";
+    CHECK(SameName(output_file, expected));
+    if (fake::fail_dxf_export) return PRO_TK_GENERAL_ERROR;
+    fake::dxf_exports.emplace_back(output_file);
     return PRO_TK_NO_ERROR;
 }
 ProError ProMdlErase(ProMdl model)
@@ -569,13 +595,27 @@ ProError ProFaminstanceErase(ProFaminstance* instance)
     fake::requires_yield = true;
     return PRO_TK_NO_ERROR;
 }
-ProError ProDrawingFromTemplateCreate(ProMdlName name, ProMdlName, ProMdlnameShortdata*, ProDwgcreateOptions options, ProDrawing* drawing, ProDwgcreateErrs* errors)
+ProError ProDrawingFromTemplateCreate(ProMdlName name, ProMdlName template_name,
+    ProMdlnameShortdata* model_data, ProDwgcreateOptions options,
+    ProDrawing* drawing, ProDwgcreateErrs* errors)
 {
     fake::Api(); CHECK(!(options & PRODWGCREATE_DISPLAY_DRAWING));
     if (fake::nested_command) RunPanelDrawings(nullptr, nullptr, nullptr);
     const ProMdl model = fake::Add(name, PRO_MDL_DRAWING);
     *drawing = reinterpret_cast<ProDrawing>(model); *errors = nullptr;
     auto& data = fake::M(model);
+    if (SameName(template_name, L"FLAT_TO_DXF"))
+    {
+        CHECK(model_data != nullptr && EndsWithName(model_data->name, L"_FLAT"));
+        const ProMdl flat = fake::Find(model_data->name, PRO_MDL_PART);
+        CHECK(flat != nullptr);
+        data.laser_drawing = true;
+        data.solids = { reinterpret_cast<ProSolid>(flat) };
+        data.views = {{1, 1, 100, 100}};
+        fake::dxf_flat_models.emplace_back(model_data->name);
+        return fake::fail_dxf_template ? PRO_TK_DWGCREATE_ERRORS : PRO_TK_NO_ERROR;
+    }
+    CHECK(SameName(template_name, L"TEST_TEMPLATE"));
     data.solids = { reinterpret_cast<ProSolid>(fake::generic), reinterpret_cast<ProSolid>(fake::generic_flat) };
     for (int sheet = 1; sheet <= 2; ++sheet)
         for (int view = 0; view < 4; ++view)
@@ -657,7 +697,13 @@ ProError ProDrawingCurrentSheetSet(ProDrawing drawing, int sheet)
 ProError ProDrawingSheetsCount(ProDrawing, int* count)
 { fake::Api(); *count = fake::hook_fixture ? 1 : 2; return PRO_TK_NO_ERROR; }
 ProError ProDwgSheetRegenerate(ProDrawing drawing, int sheet)
-{ fake::Api(); fake::ActiveDrawing(drawing); CHECK(fake::M(reinterpret_cast<ProMdl>(drawing)).sheet == sheet); ++fake::regen_count; return fake::fail_regen ? PRO_TK_GENERAL_ERROR : PRO_TK_NO_ERROR; }
+{
+    fake::Api(); fake::ActiveDrawing(drawing);
+    CHECK(fake::M(reinterpret_cast<ProMdl>(drawing)).sheet == sheet);
+    fake::last_regenerated_model = reinterpret_cast<ProMdl>(drawing);
+    ++fake::regen_count;
+    return fake::fail_regen ? PRO_TK_GENERAL_ERROR : PRO_TK_NO_ERROR;
+}
 ProError ProDrawingSolidsCollect(ProDrawing drawing, ProSolid** solids)
 { fake::Api(); fake::Array(fake::M(reinterpret_cast<ProMdl>(drawing)).solids, solids); return PRO_TK_NO_ERROR; }
 ProError ProDrawingSolidReplace(ProDrawing drawing, ProSolid from, ProSolid to, ProBoolean)
@@ -712,7 +758,7 @@ int main()
         CreateDirectoryW(L"x64\\Tests\\runtime\\config", nullptr);
         FILE* config = nullptr;
         CHECK(_wfopen_s(&config, L"x64\\Tests\\runtime\\config\\panel_drawings.cfg", L"w") == 0);
-        fputs("TEMPLATE TEST_TEMPLATE\nFLAT_SUFFIX _FLAT\n", config);
+        fputs("TEMPLATE TEST_TEMPLATE\nDXF_TEMPLATE FLAT_TO_DXF\nFLAT_SUFFIX _FLAT\n", config);
         fclose(config);
         fake::Reset(5);
         fake::selection_mode = fake::SelectionMode::Subset;
@@ -723,6 +769,11 @@ int main()
         CHECK(fake::pdf_exports == std::vector<std::wstring>({
             L"C:\\selected_pdf_output\\PANEL_2.pdf",
             L"C:\\selected_pdf_output\\PANEL_4.pdf"}));
+        CHECK(fake::dxf_exports == std::vector<std::wstring>({
+            L"C:\\selected_pdf_output\\PANEL_2.dxf",
+            L"C:\\selected_pdf_output\\PANEL_4.dxf"}));
+        CHECK(fake::dxf_flat_models == std::vector<std::wstring>({
+            L"PANEL_2_FLAT", L"PANEL_4_FLAT"}));
         CHECK(fake::retrieve_count == 4);
         CHECK(fake::ui_open_count == 1 && fake::ui_destroy_count == 1);
         CHECK(fake::ui_resource_attempts == 0);
@@ -734,13 +785,14 @@ int main()
         fake::picked_rows = {4};
         fake::Run();
         CHECK(fake::saved == std::vector<std::wstring>({L"PANEL_5"}));
+        CHECK(fake::dxf_exports.size() == 1);
         CHECK(fake::retrieve_count == 2);
         puts("PASS select all, clear selection, and create one checked instance");
 
         for (auto mode : {fake::SelectionMode::Cancel, fake::SelectionMode::Close, fake::SelectionMode::Empty})
         {
             fake::Reset(5); fake::selection_mode = mode; fake::Run();
-            CHECK(fake::saved.empty() && fake::retrieve_count == 0);
+            CHECK(fake::saved.empty() && fake::dxf_exports.empty() && fake::retrieve_count == 0);
             CHECK(fake::ui_destroy_count == 1);
         }
         fake::Reset(0); fake::Run(); CHECK(fake::ui_open_count == 0);
@@ -769,6 +821,7 @@ int main()
         fake::names = {L"HOOK_ON_600_300", L"HOOK_ON_600_600", L"HOOK_ON_2200_1600", L"HOOK_ON_4500_3000", L"HOOK_ON_1000_500"};
         fake::Run();
         CHECK(fake::saved.size() == 5);
+        CHECK(fake::dxf_exports.size() == 5);
         CHECK(fake::max_drawings == 1);
         CHECK(fake::max_windows == 2);
         CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_600_300") - 0.2) < 1e-8);
@@ -785,19 +838,21 @@ int main()
                 fake::names.push_back(L"HOOK_ON_" + std::to_wstring(width) + L"_" + std::to_wstring(height));
         fake::Run();
         CHECK(fake::saved.size() == 25);
+        CHECK(fake::dxf_exports.size() == 25);
         CHECK(fake::max_models == 5);
         puts("PASS 25 wide/tall/square sizes on the measured template; bounded session size");
         fake::Reset(100);
         fake::nested_command = true;
         fake::Run();
         CHECK(fake::saved.size() == 100);
+        CHECK(fake::dxf_exports.size() == 100);
         CHECK(fake::max_drawings == 1);
         CHECK(fake::max_windows == 2);
         CHECK(fake::max_models == 5); // Generic + generic flat + one instance pair + one drawing.
         CHECK(fake::LoadedDrawings() == 0);
         CHECK(fake::windows.size() == 1);
         CHECK(fake::retrieve_count == 200);
-        CHECK(fake::regen_count == 600); // 3 stages/sheet, independent of 4 root controllers.
+        CHECK(fake::regen_count == 700); // 600 layout passes plus one DXF-sheet pass per item.
         for (const auto& model : fake::models)
             CHECK(!model->loaded || model.get() == reinterpret_cast<fake::Model*>(fake::generic) ||
                 model.get() == reinterpret_cast<fake::Model*>(fake::generic_flat));
@@ -809,6 +864,7 @@ int main()
         const ProMdl existing = fake::Add(L"PANEL_1", PRO_MDL_DRAWING);
         fake::Run();
         CHECK(fake::saved.size() == 1);
+        CHECK(fake::dxf_exports.size() == 1);
         CHECK(fake::retrieve_count == 0);
         CHECK(fake::M(normal).loaded && fake::M(flat).loaded && fake::M(existing).loaded);
         puts("PASS pre-existing drawing and instances preserved; no redundant retrieval");
@@ -818,20 +874,30 @@ int main()
         fake::Run();
         CHECK(fake::saved.size() == 2);
         CHECK(fake::pdf_exports.size() == 2);
+        CHECK(fake::dxf_exports.size() == 2);
         CHECK(fake::retrieve_count == 4);
         puts("PASS missing flat skipped before retrieval, later instances continue");
 
         fake::Reset(3); fake::fail_pdf_export = true; fake::Run();
         CHECK(fake::saved.size() == 3 && fake::pdf_exports.empty());
+        CHECK(fake::dxf_exports.size() == 3);
         CHECK(fake::LoadedDrawings() == 0 && fake::retrieve_count == 6);
         puts("PASS PDF export errors preserve saved drawings and continue the selected batch");
+
+        fake::Reset(3); fake::fail_dxf_export = true; fake::Run();
+        CHECK(fake::saved.size() == 3 && fake::pdf_exports.size() == 3);
+        CHECK(fake::dxf_exports.empty() && fake::LoadedDrawings() == 0);
+        fake::Reset(3); fake::fail_dxf_template = true; fake::Run();
+        CHECK(fake::saved.size() == 3 && fake::pdf_exports.size() == 3);
+        CHECK(fake::dxf_exports.empty() && fake::LoadedDrawings() == 0);
+        puts("PASS DXF template/export errors keep DRW/PDF results and continue cleanup");
 
         for (bool* failure : { &fake::fail_save, &fake::fail_regen, &fake::fail_replace,
                 &fake::template_errors, &fake::fail_outline, &fake::invalid_view_handle, &fake::nan_outline })
         {
             fake::Reset(25); *failure = true; fake::Run();
             CHECK(fake::saved.empty()); CHECK(fake::LoadedDrawings() == 1);
-            CHECK(fake::pdf_exports.empty());
+            CHECK(fake::pdf_exports.empty() && fake::dxf_exports.empty());
             CHECK(fake::retrieve_count == 2);
         }
         puts("PASS save/regen/replace/template/outline/handle/NaN errors retain drawing and stop queue");

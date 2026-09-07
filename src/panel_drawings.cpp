@@ -58,6 +58,7 @@ struct TemplateRule
 struct TemplateConfig
 {
     std::wstring default_template;
+    std::wstring dxf_template = L"flat_to_dxf";
     std::wstring flat_suffix = L"_FLAT";
     std::wstring parameter_name;
     std::wstring dimension_symbol;
@@ -90,7 +91,9 @@ using Clock = std::chrono::steady_clock;
 struct DrawingJob
 {
     ProDrawing drawing = nullptr;
+    ProDrawing dxf_drawing = nullptr;
     std::wstring drawing_name;
+    std::wstring dxf_drawing_name;
     std::wstring flat_name;
     ProMdl instance_model = nullptr;
     ProMdl flat_model = nullptr;
@@ -98,11 +101,27 @@ struct DrawingJob
     bool own_flat = false;
     std::vector<DrawingViewLayout> layouts;
     int window_id = -1;
+    int dxf_window_id = -1;
     int activation_attempts = 0;
+    bool main_created = false;
+    bool dxf_result_recorded = false;
     Clock::time_point started;
 };
 
-enum class BatchPhase { Create, Layout, ReturnToSource, EraseDrawing, EraseFlat, EraseInstance, Advance };
+enum class BatchPhase
+{
+    Create,
+    Layout,
+    ReturnToSource,
+    EraseDrawing,
+    CreateDxf,
+    ExportDxf,
+    ReturnFromDxf,
+    EraseDxf,
+    EraseFlat,
+    EraseInstance,
+    Advance
+};
 
 struct DrawingBatch
 {
@@ -111,7 +130,7 @@ struct DrawingBatch
     ProMdlType generic_type = PRO_MDL_UNUSED;
     std::wstring generic_name;
     std::wstring working_directory;
-    std::wstring pdf_directory;
+    std::wstring export_directory;
     ProPDFOptions pdf_options = nullptr;
     std::vector<std::wstring> names;
     size_t index = 0;
@@ -121,6 +140,8 @@ struct DrawingBatch
     int created = 0;
     int pdf_exported = 0;
     int pdf_failed = 0;
+    int dxf_exported = 0;
+    int dxf_failed = 0;
     int skipped = 0;
     int failed = 0;
     bool callback_pending = false;
@@ -263,6 +284,12 @@ bool LoadConfig(TemplateConfig* config, FILE* log)
             continue;
         }
 
+        if (word_count >= 2 && SameName(first, L"DXF_TEMPLATE"))
+        {
+            config->dxf_template = second;
+            continue;
+        }
+
         if (word_count >= 2 && SameName(first, L"FLAT_SUFFIX"))
         {
             config->flat_suffix = second;
@@ -300,6 +327,7 @@ bool LoadConfig(TemplateConfig* config, FILE* log)
             name.find_first_of(L"./\\:*?\"<>|") == std::wstring::npos;
     };
     if ((!config->default_template.empty() && !valid_template(config->default_template)) ||
+        !valid_template(config->dxf_template) ||
         config->parameter_name.size() >= PRO_NAME_SIZE ||
         config->dimension_symbol.size() >= PRO_NAME_SIZE ||
         std::any_of(config->rules.begin(), config->rules.end(),
@@ -325,8 +353,9 @@ bool LoadConfig(TemplateConfig* config, FILE* log)
         return false;
     }
 
-    Log(log, "Config: template='%S', flat_suffix='%S', rules=%zu\n",
-        config->default_template.c_str(), config->flat_suffix.c_str(), config->rules.size());
+    Log(log, "Config: template='%S', dxf_template='%S', flat_suffix='%S', rules=%zu\n",
+        config->default_template.c_str(), config->dxf_template.c_str(),
+        config->flat_suffix.c_str(), config->rules.size());
     return true;
 }
 
@@ -1165,7 +1194,7 @@ bool ConfigurePdfExport(DrawingBatch* batch)
 
 void ExportCurrentDrawingToPdf(DrawingBatch& batch, DrawingJob& job)
 {
-    std::wstring output_path = batch.pdf_directory;
+    std::wstring output_path = batch.export_directory;
     if (!output_path.empty() && output_path.back() != L'\\' && output_path.back() != L'/')
         output_path += L'\\';
     output_path += job.drawing_name + L".pdf";
@@ -1195,6 +1224,22 @@ void ExportCurrentDrawingToPdf(DrawingBatch& batch, DrawingJob& job)
     }
 }
 
+void RecordDxfResult(
+    DrawingBatch& batch,
+    DrawingJob& job,
+    const char* result,
+    ProError err,
+    const std::wstring& output_path = std::wstring())
+{
+    if (job.dxf_result_recorded) return;
+    job.dxf_result_recorded = true;
+    if (err == PRO_TK_NO_ERROR) ++batch.dxf_exported;
+    else ++batch.dxf_failed;
+    Log(batch.log,
+        "DXF_EXPORT instance=%S result=%s output=%S toolkit_status=%d\n",
+        job.drawing_name.c_str(), result, output_path.c_str(), err);
+}
+
 void DrawingBatchAction(char*, char*, ProAppData);
 
 void FinishBatch(const char* reason)
@@ -1212,13 +1257,15 @@ void FinishBatch(const char* reason)
         g_batch->callback_pending = false;
     }
     Log(g_batch->log,
-        "BATCH_END reason=%s created=%d pdf_exported=%d pdf_failed=%d skipped=%d failed=%d processed=%zu total=%zu seconds=%.3f\n",
+        "BATCH_END reason=%s created=%d pdf_exported=%d pdf_failed=%d dxf_exported=%d dxf_failed=%d skipped=%d failed=%d processed=%zu total=%zu seconds=%.3f\n",
         reason, g_batch->created, g_batch->pdf_exported, g_batch->pdf_failed,
+        g_batch->dxf_exported, g_batch->dxf_failed,
         g_batch->skipped, g_batch->failed,
         g_batch->index, g_batch->names.size(), ElapsedSeconds(g_batch->started));
     LogMemory(g_batch->log);
-    ProTKPrintf("Panel drawings: %s; created=%d PDF=%d PDF errors=%d skipped=%d failed=%d. See panel_drawings.log\n",
+    ProTKPrintf("Panel drawings: %s; created=%d PDF=%d PDF_errors=%d DXF=%d DXF_errors=%d skipped=%d failed=%d. See panel_drawings.log\n",
         reason, g_batch->created, g_batch->pdf_exported, g_batch->pdf_failed,
+        g_batch->dxf_exported, g_batch->dxf_failed,
         g_batch->skipped, g_batch->failed);
     g_batch.reset();
 }
@@ -1258,6 +1305,138 @@ void ActivateForPhase(int window, BatchPhase phase)
         Log(g_batch->log, "FAIL activate window=%d status=%d\n", window, err);
         g_batch->stopping = true;
     }
+}
+
+bool MakeDxfDrawingName(DrawingBatch& batch, std::wstring* result)
+{
+    if (result == nullptr) return false;
+    for (int attempt = 0; attempt < 100; ++attempt)
+    {
+        wchar_t candidate[PRO_NAME_SIZE] = {};
+        if (swprintf_s(candidate, L"PDXF_%08lX_%04zu_%02d",
+                static_cast<unsigned long>(GetCurrentProcessId()),
+                batch.index % 10000, attempt) < 0)
+            return false;
+        if (FindSessionModel(candidate, PRO_MDL_DRAWING) == nullptr &&
+            !DrawingFileExists(batch.working_directory, candidate))
+        {
+            *result = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+void CreateDxfDrawing()
+{
+    DrawingBatch& batch = *g_batch;
+    DrawingJob& job = batch.job;
+    if (!job.main_created || job.flat_model == nullptr)
+    {
+        ScheduleBatch(BatchPhase::EraseFlat);
+        return;
+    }
+    if (!MakeDxfDrawingName(batch, &job.dxf_drawing_name))
+    {
+        RecordDxfResult(batch, job, "DXF_CREATE_ERROR", PRO_TK_INVALID_NAME);
+        ScheduleBatch(BatchPhase::EraseFlat);
+        return;
+    }
+
+    ProMdlName drawing_name = {};
+    ProMdlName template_name = {};
+    CopyWide(drawing_name, job.dxf_drawing_name);
+    CopyWide(template_name, batch.config.dxf_template);
+    ProMdlnameShortdata model_data = {};
+    FillModelShortData(job.flat_model, job.flat_name, &model_data);
+    ProDwgcreateErrs errors = nullptr;
+    const auto started = Clock::now();
+    const ProError create_err = ProDrawingFromTemplateCreate(drawing_name,
+        template_name, &model_data, PRODWGCREATE_WRITE_ERRORS_TO_FILE,
+        &job.dxf_drawing, &errors);
+    Log(batch.log,
+        "TIMING dxf_drawing_create seconds=%.3f status=%d template=%S model=%S temporary=%S\n",
+        ElapsedSeconds(started), create_err, batch.config.dxf_template.c_str(),
+        job.flat_name.c_str(), job.dxf_drawing_name.c_str());
+    LogDrawingCreateErrors(batch.log, job.dxf_drawing, errors);
+    if (errors != nullptr) ProDwgcreateErrsFree(&errors);
+    if (create_err == PRO_TK_E_FOUND)
+        job.dxf_drawing = nullptr; // Never operate on a pre-existing drawing.
+    if (create_err != PRO_TK_NO_ERROR || job.dxf_drawing == nullptr)
+    {
+        RecordDxfResult(batch, job, "DXF_CREATE_ERROR", create_err);
+        ScheduleBatch(job.dxf_drawing != nullptr ? BatchPhase::EraseDxf :
+            BatchPhase::EraseFlat);
+        return;
+    }
+
+    ProError err = ProObjectwindowMdlnameCreate(drawing_name, PRO_DRAWING,
+        &job.dxf_window_id);
+    if (err == PRO_TK_NO_ERROR)
+        err = ProMdlDisplay(reinterpret_cast<ProMdl>(job.dxf_drawing));
+    if (err != PRO_TK_NO_ERROR)
+    {
+        RecordDxfResult(batch, job, "DXF_CREATE_ERROR", err);
+        ScheduleBatch(job.dxf_window_id >= 0 ? BatchPhase::ReturnFromDxf :
+            BatchPhase::EraseDxf);
+        return;
+    }
+    job.activation_attempts = 1;
+    ActivateForPhase(job.dxf_window_id, BatchPhase::ExportDxf);
+}
+
+void ExportDxfDrawing()
+{
+    DrawingBatch& batch = *g_batch;
+    DrawingJob& job = batch.job;
+    if (FindSessionModel(job.dxf_drawing_name, PRO_MDL_DRAWING) !=
+        reinterpret_cast<ProMdl>(job.dxf_drawing))
+    {
+        RecordDxfResult(batch, job, "DXF_EXPORT_ERROR", PRO_TK_E_NOT_FOUND);
+        ActivateForPhase(batch.source_window, BatchPhase::ReturnFromDxf);
+        return;
+    }
+    if (!IsActiveModel(reinterpret_cast<ProMdl>(job.dxf_drawing), job.dxf_window_id))
+    {
+        if (++job.activation_attempts <= 3)
+            ActivateForPhase(job.dxf_window_id, BatchPhase::ExportDxf);
+        else
+        {
+            RecordDxfResult(batch, job, "DXF_EXPORT_ERROR", PRO_TK_BAD_CONTEXT);
+            ActivateForPhase(batch.source_window, BatchPhase::ReturnFromDxf);
+        }
+        return;
+    }
+
+    std::wstring output_path = batch.export_directory;
+    if (!output_path.empty() && output_path.back() != L'\\' &&
+        output_path.back() != L'/')
+        output_path += L'\\';
+    output_path += job.drawing_name + L".dxf";
+
+    ProError err = PRO_TK_BAD_INPUTS;
+    const auto started = Clock::now();
+    if (output_path.size() < PRO_PATH_SIZE)
+    {
+        int sheet = 0;
+        err = ProDrawingCurrentSheetGet(job.dxf_drawing, &sheet);
+        if (err == PRO_TK_NO_ERROR)
+            err = ProDwgSheetRegenerate(job.dxf_drawing, sheet);
+        if (err == PRO_TK_NO_ERROR)
+        {
+            ProPath output_file = {};
+            CopyWide(output_file, output_path);
+            err = Pro2dExport(PRO_DXF_FILE, output_file,
+                reinterpret_cast<ProMdl>(job.dxf_drawing), nullptr);
+        }
+    }
+    Log(batch.log, "TIMING dxf seconds=%.3f status=%d output=%S\n",
+        ElapsedSeconds(started), err, output_path.c_str());
+    RecordDxfResult(batch, job,
+        err == PRO_TK_NO_ERROR ? "DXF_EXPORTED" : "DXF_EXPORT_ERROR",
+        err, output_path);
+    job.activation_attempts = 1;
+    ActivateForPhase(batch.source_window, BatchPhase::ReturnFromDxf);
 }
 
 bool InitBatchInstance(const std::wstring& name, ProFaminstance* instance)
@@ -1446,6 +1625,7 @@ void LayoutCurrentDrawing()
         return;
     }
     ++batch.created;
+    job.main_created = true;
     LogResult(batch.log, job.drawing_name, "DRAWING_CREATED");
     ExportCurrentDrawingToPdf(batch, job);
     job.layouts.clear();
@@ -1505,7 +1685,8 @@ void AdvanceBatch()
     }
 
     DrawingJob& job = batch.job;
-    if (batch.phase != BatchPhase::Layout && batch.phase != BatchPhase::ReturnToSource &&
+    if (batch.phase != BatchPhase::Layout && batch.phase != BatchPhase::ExportDxf &&
+        batch.phase != BatchPhase::ReturnToSource && batch.phase != BatchPhase::ReturnFromDxf &&
         !IsActiveModel(batch.generic_model, batch.source_window))
     {
         FinishBatch("active model changed; models retained");
@@ -1518,6 +1699,9 @@ void AdvanceBatch()
         break;
     case BatchPhase::Layout:
         LayoutCurrentDrawing();
+        break;
+    case BatchPhase::ExportDxf:
+        ExportDxfDrawing();
         break;
     case BatchPhase::ReturnToSource:
         if (!IsActiveModel(batch.generic_model, batch.source_window))
@@ -1544,7 +1728,8 @@ void AdvanceBatch()
     case BatchPhase::EraseDrawing:
         if (job.drawing == nullptr)
         {
-            ScheduleBatch(BatchPhase::EraseFlat);
+            ScheduleBatch(job.main_created ? BatchPhase::CreateDxf :
+                BatchPhase::EraseFlat);
             break;
         }
         if (FindSessionModel(job.drawing_name, PRO_MDL_DRAWING) != reinterpret_cast<ProMdl>(job.drawing))
@@ -1552,20 +1737,73 @@ void AdvanceBatch()
             FinishBatch("drawing changed before cleanup");
             break;
         }
-        if (!ScheduleBatch(BatchPhase::EraseFlat)) break;
+        if (!ScheduleBatch(BatchPhase::CreateDxf)) break;
         {
             const ProError err = ProMdlErase(reinterpret_cast<ProMdl>(job.drawing));
             Log(batch.log, "CLEANUP drawing=%S status=%d\n", job.drawing_name.c_str(), err);
             if (err != PRO_TK_NO_ERROR) batch.stopping = true;
         }
         break; // Yield immediately after ProMdlErase, including for a non-active drawing.
-    case BatchPhase::EraseFlat:
+    case BatchPhase::CreateDxf:
         if (job.drawing != nullptr && !SessionModelAbsent(job.drawing_name, PRO_MDL_DRAWING))
         {
             FinishBatch("drawing still in session after erase");
             break;
         }
         job.drawing = nullptr;
+        CreateDxfDrawing();
+        break;
+    case BatchPhase::ReturnFromDxf:
+        if (!IsActiveModel(batch.generic_model, batch.source_window))
+        {
+            if (++job.activation_attempts <= 3)
+                ActivateForPhase(batch.source_window, BatchPhase::ReturnFromDxf);
+            else FinishBatch("source window unavailable after DXF export; models retained");
+            break;
+        }
+        if (job.dxf_window_id >= 0)
+        {
+            ProMdl owner = nullptr;
+            if (job.dxf_window_id == batch.source_window ||
+                ProWindowMdlGet(job.dxf_window_id, &owner) != PRO_TK_NO_ERROR ||
+                owner != reinterpret_cast<ProMdl>(job.dxf_drawing) ||
+                ProWindowDelete(job.dxf_window_id) != PRO_TK_NO_ERROR)
+            {
+                FinishBatch("cannot close temporary DXF drawing window");
+                break;
+            }
+            job.dxf_window_id = -1;
+        }
+        ScheduleBatch(BatchPhase::EraseDxf);
+        break;
+    case BatchPhase::EraseDxf:
+        if (job.dxf_drawing == nullptr)
+        {
+            ScheduleBatch(BatchPhase::EraseFlat);
+            break;
+        }
+        if (FindSessionModel(job.dxf_drawing_name, PRO_MDL_DRAWING) !=
+            reinterpret_cast<ProMdl>(job.dxf_drawing))
+        {
+            FinishBatch("temporary DXF drawing changed before cleanup");
+            break;
+        }
+        if (!ScheduleBatch(BatchPhase::EraseFlat)) break;
+        {
+            const ProError err = ProMdlErase(reinterpret_cast<ProMdl>(job.dxf_drawing));
+            Log(batch.log, "CLEANUP dxf_drawing=%S status=%d\n",
+                job.dxf_drawing_name.c_str(), err);
+            if (err != PRO_TK_NO_ERROR) batch.stopping = true;
+        }
+        break;
+    case BatchPhase::EraseFlat:
+        if (job.dxf_drawing != nullptr &&
+            !SessionModelAbsent(job.dxf_drawing_name, PRO_MDL_DRAWING))
+        {
+            FinishBatch("temporary DXF drawing still in session after erase");
+            break;
+        }
+        job.dxf_drawing = nullptr;
         EraseOwnedInstance(job.flat_name, job.own_flat, BatchPhase::EraseInstance);
         break;
     case BatchPhase::EraseInstance:
@@ -1680,7 +1918,7 @@ void ShowSelectionError(ProError status, FILE* log)
     Log(log, "SELECTION_ERROR notification status=%d\n", display_err);
 }
 
-bool ChoosePdfDirectory(
+bool ChooseExportDirectory(
     const std::wstring& default_directory,
     std::wstring* selected_directory,
     FILE* log)
@@ -1692,7 +1930,7 @@ bool ChoosePdfDirectory(
     ProPath default_path = {};
     ProPath selected_path = {};
     CopyWide(dialog_title,
-        SelectionText("PanelDrawingsPdfFolderTitle", L"Select PDF folder"));
+        SelectionText("PanelDrawingsPdfFolderTitle", L"Select PDF and DXF folder"));
     CopyWide(default_path, default_directory);
     const ProError err = ProDirectoryChoose(dialog_title, nullptr, nullptr,
         default_path, selected_path);
@@ -1704,7 +1942,7 @@ bool ChoosePdfDirectory(
     if (err != PRO_TK_NO_ERROR || selected_path[0] == L'\0')
     {
         Log(log, "PDF_DIRECTORY_ERROR status=%d\n", err);
-        ProTKPrintf("Panel drawings: cannot select PDF output folder; see panel_drawings.log\n");
+        ProTKPrintf("Panel drawings: cannot select PDF/DXF output folder; see panel_drawings.log\n");
         return false;
     }
     *selected_directory = selected_path;
@@ -2032,7 +2270,7 @@ int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
         std::vector<std::wstring> chosen;
         if (!ChooseInstances(batch->names, &chosen, batch->log)) return 0;
         batch->names = std::move(chosen);
-        if (!ChoosePdfDirectory(batch->working_directory, &batch->pdf_directory,
+        if (!ChooseExportDirectory(batch->working_directory, &batch->export_directory,
                 batch->log)) return 0;
         if (!ConfigurePdfExport(batch.get()))
         {
@@ -2040,9 +2278,9 @@ int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
             return 0;
         }
         batch->started = Clock::now(); // Exclude time spent choosing instances.
-        Log(batch->log, "\nBATCH_BEGIN algorithm=%s generic=%S count=%zu directory=%S pdf_directory=%S\n",
+        Log(batch->log, "\nBATCH_BEGIN algorithm=%s generic=%S count=%zu directory=%S export_directory=%S\n",
             kLayoutVersion, batch->generic_name.c_str(), batch->names.size(), directory,
-            batch->pdf_directory.c_str());
+            batch->export_directory.c_str());
         LogMemory(batch->log);
         g_batch = std::move(batch);
         ScheduleBatch(BatchPhase::Create);

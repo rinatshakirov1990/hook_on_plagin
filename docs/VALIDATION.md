@@ -81,6 +81,25 @@ deferred once with dialog-associated `ProUIDialogAppActionSet`; after Creo retur
 to its event loop, all check states are read together. The contract simulation
 reproduces this pre-commit callback order and verifies subset creation afterward.
 
+## Flat-pattern DXF export update — 2026-09-08
+
+The configuration now includes `DXF_TEMPLATE flat_to_dxf`. After the main
+drawing is saved and exported to PDF, the queue erases it, then creates one
+temporary drawing from this second template with the matching `<instance>_FLAT`
+model supplied as its default model. The temporary drawing is displayed and
+activated, its current sheet is regenerated, and `Pro2dExport(PRO_DXF_FILE, ...,
+nullptr)` writes `<instance>.dxf` to the same selected export directory. With
+null export data, the Creo 8 contract exports the current sheet to model space.
+The temporary drawing is never saved and is erased before either family-table
+instance is released.
+
+The deterministic tests verify the configured template name, the exact `_FLAT`
+model passed into every temporary drawing, exact DXF output names, active-window
+requirements, regeneration before export, bounded cleanup, and continued
+processing after template or DXF export failures. The saved `.drw` and PDF remain
+successful when DXF fails. The integrated DXF path still requires confirmation
+with the user's real `flat_to_dxf` template and laser workflow in Creo 8.
+
 ## Verified working release
 
 The user confirmed that the updated plugin works correctly in Creo 8. The native
@@ -191,7 +210,8 @@ on a different computer. The command callback uses the SDK's declared signature.
   `ProDrawingViewScaleSet` and `ProDrawingViewMove` require the current window.
 - `includes/ProUtil.h`: `ProToolkitApplTextPathGet` returns the application's
   directory containing `text`; `ProDirectoryChoose` returns a user-selected
-  directory or `PRO_TK_USER_ABORT`.
+  directory or `PRO_TK_USER_ABORT`; `Pro2dExport` supports `PRO_DXF_FILE` and
+  defaults to exporting the current sheet to model space when data is null.
 - `includes/ProPDF.h`: `ProPDFExport` requires a loaded model displayed in a
   window and a full output path including the extension.
 
@@ -209,9 +229,10 @@ and rejects any Toolkit call made before that return. The scenarios cover:
 
 - 100 normal instances with matching flats, two sheets and four root views on
   each sheet: 100 saves, at most one generated drawing, two windows and five
-  loaded models (generic, generic flat, current pair, current drawing).
-- 600 sheet regenerations in that fixture: three per sheet for baseline, probe
-  and application, regardless of the four root controllers. This is an API call
+  loaded models (generic, generic flat, current pair, and either the main or
+  temporary DXF drawing).
+- 700 sheet regenerations in that fixture: 600 main-drawing passes for baseline,
+  probe and application plus 100 temporary DXF drawing regenerations. This is an API call
   count, not a real-world speed measurement. Larger geometry, positioning changes
   and corrections can require more passes.
 - Repeated command invocation during retrieval/creation.
@@ -220,6 +241,8 @@ and rejects any Toolkit call made before that return. The scenarios cover:
 - Missing flats do not prevent later valid items from running.
 - Exact PDF paths, folder cancellation before retrieval, PDF option lifetime,
   and continued drawing creation after individual PDF write errors.
+- Exact DXF paths and flat-instance mappings; transient drawing lifecycle;
+  continued cleanup and processing after DXF template/export errors.
 - Template, replacement, regeneration, save, invalid handle and invalid outline
   errors stop the queue and retain the current drawing without a successful save.
 - Failed cleanup, callback registration and window activation; changing the

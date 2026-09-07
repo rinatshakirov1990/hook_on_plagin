@@ -1,14 +1,15 @@
 # panel_drawings
 
 Creo 8 Pro/TOOLKIT DLL that creates one drawing for each selected non-flat
-instance of the active generic panel model and exports every new drawing to PDF.
+instance of the active generic panel model, exports it to PDF, and exports its
+flat pattern to DXF for laser cutting.
 
 [Инструкция по использованию на русском](docs/USAGE_RU.md).
 
 ## Clone and run on another computer
 
 The repository includes the current DLL in **`bin/creo8/panel_drawings.dll`**,
-including instance selection and PDF export. A normal `git clone` downloads it along with the
+including instance selection, PDF export and flat-pattern DXF export. A normal `git clone` downloads it along with the
 code, messages, test model, template and example drawings. Compilation is optional.
 
 ```text
@@ -26,7 +27,7 @@ Verified in Creo 8.0.12.0: five supplied instances processed successfully in
 26.544 seconds, with the user confirming the resulting drawings. The checked
 model, template and outputs are preserved in [examples/hook_on](examples/hook_on/README.md).
 That earlier verified DLL remains in the GitHub release `creo8-bounded-zones-v2`.
-The current bundled DLL adds instance selection and PDF export; its checksum and precise validation
+The current bundled DLL adds instance selection and PDF/DXF export; its checksum and precise validation
 status are in [bin/creo8/build-info.json](bin/creo8/build-info.json).
 
 ## Required model and template setup
@@ -41,26 +42,33 @@ status are in [bin/creo8/build-info.json](bin/creo8/build-info.json).
 4. Arrange all required views, sections/details A, B, and C, dimensions, notes,
    and model parameters in the template. The plugin preserves those view zones
    and only replaces the two drawing models.
+5. Provide a second drawing template for laser cutting. Its default name is
+   `flat_to_dxf`; it should contain only the flat-pattern view, without a frame,
+   format or other drawing geometry. The plugin supplies each matching `_FLAT`
+   instance as this template's drawing model.
 
 Set the real template name in `config\panel_drawings.cfg`, without `.drw`:
 
 ```text
 TEMPLATE MY_PANEL_TEMPLATE
+DXF_TEMPLATE flat_to_dxf
 FLAT_SUFFIX _FLAT
 ```
 
 The command opens a check-list of normal instances, initially unchecked. Choose
-individual instances or use **Select all**, then click **Create drawings and PDF**.
+individual instances or use **Select all**, then click **Create drawings, PDF and DXF**.
 **Clear selection** unchecks every row; **Cancel** or the window close button
 returns without retrieving models or creating drawings. Flat rows are hidden;
 the matching flat model is retrieved automatically for each chosen instance.
 The selected count is shown, and creation is disabled while it is zero.
 
-After confirming the instances, choose the PDF output folder in Creo's standard
+After confirming the instances, choose the PDF and DXF output folder in Creo's standard
 directory browser. Cancelling that browser stops the command before any models
 are retrieved. The folder is selected once per batch. Each successful drawing
-save is followed by a 2D PDF export named `<instance>.pdf`; the PDF viewer is not
-opened automatically.
+save is followed by a 2D PDF export named `<instance>.pdf`. The plugin then
+creates a temporary drawing from `DXF_TEMPLATE` and the matching flat instance,
+exports its current sheet to model space as `<instance>.dxf`, and erases the
+temporary drawing without saving it. The PDF viewer is not opened automatically.
 
 The selector creates its controls directly through the Creo 8 API; it does not
 load a `.res` file. Translated strings are in `text/russian/panel_drawings.txt`
@@ -70,11 +78,12 @@ operation. The published
 `creo8-bounded-zones-v2` release predates this selector.
 
 The plugin first collects only instance names, and starts work only after the
-choice and PDF folder are confirmed. It processes selected instances
+choice and export folder are confirmed. It processes selected instances
 in family-table order, one normal/flat pair at a time: create `<instance>.drw`, activate its window, replace
 the two template models, fit the views, save in the current Creo working
-directory, and export PDF to the selected folder. It then returns to the source model, closes and erases the generated
-drawing, and erases the two instances only if this job loaded them. Each erase
+directory, export PDF, and export the flat-pattern DXF to the selected folder.
+It then returns to the source model, closes and erases generated temporary data,
+and erases the two instances only if this job loaded them. Each erase
 finishes through the Creo event loop before the next operation begins.
 
 Existing drawings in session or in the working directory are skipped before
@@ -84,6 +93,8 @@ retain the incomplete drawing in session for inspection; it is not saved as a
 successful result. A cleanup failure stops the batch before it loads more models.
 A PDF export error is logged and the batch continues because the Creo drawing is
 already saved.
+A DXF template or export error is also logged without removing the saved drawing
+or PDF, and later selected instances continue.
 
 ## View fitting
 
@@ -150,8 +161,9 @@ CREATE_ERROR
 REGEN_OR_SAVE_ERROR
 ```
 
-Each PDF attempt adds `PDF_EXPORTED` or `PDF_EXPORT_ERROR`. `BATCH_BEGIN` records
-both output directories, while `BATCH_END` includes `pdf_exported` and `pdf_failed`.
+Each export attempt adds `PDF_EXPORTED`/`PDF_EXPORT_ERROR` and
+`DXF_EXPORTED`/`DXF_CREATE_ERROR`/`DXF_EXPORT_ERROR`. `BATCH_BEGIN` records
+both output directories, while `BATCH_END` includes PDF and DXF counters.
 Both records include counters and elapsed
 time. `ITEM_BEGIN`/`ITEM_END`, `TIMING`, `REGEN`, and `CLEANUP` show progress and API
 statuses. `MEMORY` reports process private memory and working set between items.

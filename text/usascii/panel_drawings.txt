@@ -27,7 +27,7 @@ Clear selection
 #
 #
 PanelDrawingsStartSelected
-Create drawings and PDF
+Create drawings, PDF and DXF
 #
 #
 PanelDrawingsCancel
@@ -35,7 +35,7 @@ Cancel
 #
 #
 PanelDrawingsPdfFolderTitle
-PDF output folder
+PDF and DXF output folder
 #
 #
 PanelDrawingsSelectError

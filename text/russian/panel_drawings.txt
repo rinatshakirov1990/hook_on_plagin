@@ -27,7 +27,7 @@ PanelDrawingsSelectNone
 #
 #
 PanelDrawingsStartSelected
-Создать чертежи и PDF
+Создать чертежи, PDF и DXF
 #
 #
 PanelDrawingsCancel
@@ -35,7 +35,7 @@ PanelDrawingsCancel
 #
 #
 PanelDrawingsPdfFolderTitle
-Папка для PDF
+Папка для PDF и DXF
 #
 #
 PanelDrawingsSelectError

@@ -10,6 +10,9 @@ failures and re-entry while the native modal dialog would be open.
 PDF coverage checks folder cancellation before model retrieval, exact output
 paths, option lifetime, successful export ordering and continued batching after
 an injected PDF write error.
+DXF coverage verifies that `flat_to_dxf` receives the matching `_FLAT` model,
+exports the regenerated current sheet to the exact `.dxf` path, never saves the
+temporary drawing, keeps session bounds, and cleans up after template/export errors.
 
 `selector_smoke.vcxproj` builds a separate native construction check. Run its
 executable with the full path to `native_launchers/start_graphics.cmd`, using the
