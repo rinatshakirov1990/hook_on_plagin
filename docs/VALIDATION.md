@@ -1,4 +1,4 @@
-# Validation — 2026-09-05
+# Validation — 2026-09-08
 
 Target: Creo Parametric 8.0.12.0, Windows x64, Visual Studio 2019 v142.
 
@@ -53,6 +53,33 @@ case rejects all resource-backed dialog creation yet still creates the selector;
 component setup failures display an error and perform no model retrieval. The
 native construction check above supplements these tests. The five-drawing native
 confirmation below applies to the earlier release without the selection dialog.
+
+## PDF export update — 2026-09-08
+
+After instance selection, the command now calls the Creo 8
+`ProDirectoryChoose` browser once and stores the chosen output folder for the
+batch. Cancelling the folder browser stops before model retrieval. After each
+successful `ProMdlSave`, the active and displayed drawing is exported with
+`ProPDFExport` as `<instance>.pdf`. The options explicitly select 2D drawing
+export and disable automatic viewer launch.
+
+Contract tests verify exact output paths, one reusable PDF options object per
+batch, cleanup of that object, folder cancellation, options allocation failure,
+and PDF write failure. A failed PDF export leaves the successful `.drw` save in
+place, records `PDF_EXPORT_ERROR`, and continues with later selected instances.
+This new export path has compiled and passed simulated API contract tests against
+the installed Creo 8.0.12.0 headers. The earlier native probe exported
+`template_preview.pdf` with `ProPDFExport` status 0, confirming the underlying
+Creo 8 PDF API and license on this computer. The new integrated folder selection
+and per-created-drawing batch still need a user run in Creo.
+
+The first user run exposed Creo 8 list callback timing: a manually clicked check
+mark was visible on screen while `ProUIListStateGet` still returned its previous
+state inside `ProUIListSelectActionSet`. The counter stayed at zero and only the
+programmatic **Select all** path enabled creation. Manual checkbox refresh is now
+deferred once with dialog-associated `ProUIDialogAppActionSet`; after Creo returns
+to its event loop, all check states are read together. The contract simulation
+reproduces this pre-commit callback order and verifies subset creation afterward.
 
 ## Verified working release
 
@@ -163,7 +190,10 @@ on a different computer. The command callback uses the SDK's declared signature.
 - `includes/ProDrawing.h`: regeneration requires the sheet/view to be displayed;
   `ProDrawingViewScaleSet` and `ProDrawingViewMove` require the current window.
 - `includes/ProUtil.h`: `ProToolkitApplTextPathGet` returns the application's
-  directory containing `text`.
+  directory containing `text`; `ProDirectoryChoose` returns a user-selected
+  directory or `PRO_TK_USER_ABORT`.
+- `includes/ProPDF.h`: `ProPDFExport` requires a loaded model displayed in a
+  window and a full output path including the extension.
 
 The URL in `dox/api.txt` opens the PTC **11.0** help center. The installed headers
 and local **8.0.12.0** PDF were used for version-specific contracts.
@@ -188,6 +218,8 @@ and rejects any Toolkit call made before that return. The scenarios cover:
 - Pre-existing drawings and instance models are preserved, without redundant
   retrieval for skipped drawings.
 - Missing flats do not prevent later valid items from running.
+- Exact PDF paths, folder cancellation before retrieval, PDF option lifetime,
+  and continued drawing creation after individual PDF write errors.
 - Template, replacement, regeneration, save, invalid handle and invalid outline
   errors stop the queue and retain the current drawing without a successful save.
 - Failed cleanup, callback registration and window activation; changing the

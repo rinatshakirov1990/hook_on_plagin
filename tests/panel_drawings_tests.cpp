@@ -37,14 +37,17 @@ std::map<int, ProMdl> windows;
 std::map<void*, int> arrays;
 std::vector<std::wstring> names;
 std::vector<std::wstring> saved;
+std::vector<std::wstring> pdf_exports;
 std::map<std::wstring, double> saved_root_scales;
 ProMdl generic = nullptr, generic_flat = nullptr;
 int active_window = 1, next_window = 2, activate_on_return = -1;
 ProMdl erase_on_return = nullptr;
 ProUIAction pending_action = nullptr;
+ProUIAction dialog_pending_action = nullptr;
 bool requires_yield = false;
 bool contract_failed = false;
 bool fail_save = false, fail_regen = false, fail_replace = false;
+bool fail_pdf_options = false, fail_pdf_export = false, cancel_pdf_directory = false;
 bool fail_activate = false, fail_schedule = false, fail_erase = false;
 bool template_errors = false, fail_outline = false, nested_command = false;
 bool invalid_view_handle = false;
@@ -55,6 +58,7 @@ SelectionMode selection_mode = SelectionMode::All;
 std::vector<size_t> picked_rows;
 std::vector<std::string> ui_ids;
 std::vector<std::wstring> ui_labels;
+std::wstring selection_count_text;
 std::map<std::string, ProUIMixedState> ui_checks;
 std::map<std::string, ProUIAction> ui_actions;
 std::map<std::string, std::string> ui_components;
@@ -67,8 +71,10 @@ bool fail_ui_component = false;
 int ui_resource_attempts = 0, ui_error_messages = 0;
 int ui_choice = 0, ui_open_count = 0, ui_destroy_count = 0;
 int max_drawings = 0, max_windows = 0, max_models = 0, retrieve_count = 0, regen_count = 0;
+int pdf_options_live = 0;
 std::wstring absent_flat;
 std::wstring working_directory = L"C:\\panel_drawings_contract_tests_unused";
+std::wstring pdf_directory = L"C:\\selected_pdf_output";
 
 void Api()
 {
@@ -121,16 +127,17 @@ void Reset(int count = 25)
 {
     g_batch.reset();
     CHECK(arrays.empty());
-    models.clear(); windows.clear(); names.clear(); saved.clear(); saved_root_scales.clear();
+    models.clear(); windows.clear(); names.clear(); saved.clear(); pdf_exports.clear(); saved_root_scales.clear();
     active_window = 1; next_window = 2; activate_on_return = -1;
-    erase_on_return = nullptr; pending_action = nullptr;
+    erase_on_return = nullptr; pending_action = nullptr; dialog_pending_action = nullptr;
     requires_yield = contract_failed = false;
     fail_save = fail_regen = fail_replace = fail_activate = fail_schedule = fail_erase = false;
+    fail_pdf_options = fail_pdf_export = cancel_pdf_directory = false;
     template_errors = fail_outline = nested_command = invalid_view_handle = false;
     nan_outline = false;
     hook_fixture = false;
     selection_mode = SelectionMode::All;
-    picked_rows.clear(); ui_ids.clear(); ui_labels.clear(); ui_checks.clear(); ui_actions.clear(); ui_components.clear();
+    picked_rows.clear(); ui_ids.clear(); ui_labels.clear(); selection_count_text.clear(); ui_checks.clear(); ui_actions.clear(); ui_components.clear();
     ui_close = nullptr;
     ui_created = ui_create_enabled = ui_exited = false;
     fail_ui_create = fail_ui_activate = fail_ui_read = fail_ui_set = mixed_ui_state = reenter_selector = false;
@@ -139,8 +146,10 @@ void Reset(int count = 25)
     ui_resource_attempts = ui_error_messages = 0;
     ui_choice = ui_open_count = ui_destroy_count = 0;
     max_drawings = max_windows = max_models = retrieve_count = regen_count = 0;
+    CHECK(pdf_options_live == 0);
     absent_flat.clear();
     working_directory = L"C:\\panel_drawings_contract_tests_unused";
+    pdf_directory = L"C:\\selected_pdf_output";
     generic = Add(L"PANEL", PRO_MDL_PART);
     generic_flat = Add(L"PANEL_FLAT", PRO_MDL_PART);
     windows[1] = generic;
@@ -178,6 +187,8 @@ void Pump()
     CHECK(!g_command_running);
     CHECK(g_active_selection == nullptr);
     CHECK(!ui_created);
+    CHECK(dialog_pending_action == nullptr);
+    CHECK(pdf_options_live == 0);
     CHECK(arrays.empty());
 }
 void Run()
@@ -200,6 +211,16 @@ ProError ProToolkitApplTextPathGet(ProPath path)
 { fake::Api(); wcscpy_s(path, PRO_PATH_SIZE, L"."); return PRO_TK_NO_ERROR; }
 ProError ProDirectoryCurrentGet(ProPath path)
 { fake::Api(); wcscpy_s(path, PRO_PATH_SIZE, fake::working_directory.c_str()); return PRO_TK_NO_ERROR; }
+ProError ProDirectoryChoose(ProName, ProPath*, ProName*, ProPath default_path, ProPath selected_path)
+{
+    fake::Api();
+    CHECK(!fake::ui_created);
+    CHECK(fake::retrieve_count == 0 && fake::saved.empty());
+    CHECK(SameName(default_path, fake::working_directory));
+    if (fake::cancel_pdf_directory) return PRO_TK_USER_ABORT;
+    wcscpy_s(selected_path, PRO_PATH_SIZE, fake::pdf_directory.c_str());
+    return PRO_TK_NO_ERROR;
+}
 ProError ProMdlCurrentGet(ProMdl* model)
 { fake::Api(); *model = fake::windows[fake::active_window]; return PRO_TK_NO_ERROR; }
 ProError ProMdlnameInit(ProMdlName name, ProMdlfileType type, ProMdl* model)
@@ -269,6 +290,41 @@ ProError ProMdlSave(ProMdl model)
     fake::saved.push_back(fake::M(model).name);
     return PRO_TK_NO_ERROR;
 }
+ProError ProPDFoptionsAlloc(ProPDFOptions* options)
+{
+    fake::Api();
+    if (fake::fail_pdf_options) return PRO_TK_GENERAL_ERROR;
+    *options = reinterpret_cast<ProPDFOptions>(new int(1));
+    ++fake::pdf_options_live;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProPDFoptionsBoolpropertySet(ProPDFOptions options, ProPDFOptionType type, ProBoolean value)
+{
+    fake::Api(); CHECK(options != nullptr); CHECK(type == PRO_PDFOPT_LAUNCH_VIEWER);
+    CHECK(value == PRO_B_FALSE); return PRO_TK_NO_ERROR;
+}
+ProError ProPDFoptionsIntpropertySet(ProPDFOptions options, ProPDFOptionType type, int value)
+{
+    fake::Api(); CHECK(options != nullptr); CHECK(type == PRO_PDFOPT_EXPORT_MODE);
+    CHECK(value == PRO_PDF_2D_DRAWING); return PRO_TK_NO_ERROR;
+}
+ProError ProPDFoptionsFree(ProPDFOptions options)
+{
+    fake::Api(); CHECK(options != nullptr); CHECK(fake::pdf_options_live == 1);
+    delete reinterpret_cast<int*>(options); --fake::pdf_options_live; return PRO_TK_NO_ERROR;
+}
+ProError ProPDFExport(ProMdl model, ProPath output_file, ProPDFOptions options)
+{
+    fake::Api();
+    fake::ActiveDrawing(reinterpret_cast<ProDrawing>(model));
+    CHECK(options != nullptr && fake::pdf_options_live == 1);
+    CHECK(!fake::saved.empty() && SameName(fake::saved.back(), fake::M(model).name));
+    const std::wstring expected = fake::pdf_directory + L"\\" + fake::M(model).name + L".pdf";
+    CHECK(SameName(output_file, expected));
+    if (fake::fail_pdf_export) return PRO_TK_CANT_WRITE;
+    fake::pdf_exports.emplace_back(output_file);
+    return PRO_TK_NO_ERROR;
+}
 ProError ProMdlErase(ProMdl model)
 {
     fake::Api(); CHECK(model != fake::generic); CHECK(fake::M(model).type == PRO_MDL_DRAWING);
@@ -278,10 +334,18 @@ ProError ProMdlErase(ProMdl model)
     fake::erase_on_return = model; fake::requires_yield = true;
     return PRO_TK_NO_ERROR;
 }
-ProError ProUIDialogAppActionSet(char*, ProUIAction action, ProAppData)
-{ fake::Api(); if (fake::fail_schedule) return PRO_TK_GENERAL_ERROR; CHECK(!fake::pending_action); fake::pending_action = action; return PRO_TK_NO_ERROR; }
-ProError ProUIDialogAppActionRemove(char*, ProUIAction, ProAppData)
-{ fake::Api(); fake::pending_action = nullptr; return PRO_TK_NO_ERROR; }
+ProError ProUIDialogAppActionSet(char* dialog, ProUIAction action, ProAppData)
+{
+    fake::Api(); if (fake::fail_schedule) return PRO_TK_GENERAL_ERROR;
+    ProUIAction& pending = dialog == nullptr ? fake::pending_action : fake::dialog_pending_action;
+    CHECK(pending == nullptr); pending = action; return PRO_TK_NO_ERROR;
+}
+ProError ProUIDialogAppActionRemove(char* dialog, ProUIAction, ProAppData)
+{
+    fake::Api();
+    (dialog == nullptr ? fake::pending_action : fake::dialog_pending_action) = nullptr;
+    return PRO_TK_NO_ERROR;
+}
 ProError ProMessageToBuffer(ProLine, ProFileName, ProCharLine, ...) { return PRO_TK_E_NOT_FOUND; }
 ProError ProUIDialogCreate(char* dialog, char* resource)
 {
@@ -334,6 +398,7 @@ ProError ProUIDialogDestroy(char*)
 {
     fake::Api(); CHECK(fake::ui_created);
     CHECK(g_active_selection == nullptr);
+    fake::dialog_pending_action = nullptr; // Creo cancels actions associated with a destroyed dialog.
     fake::ui_created = false; ++fake::ui_destroy_count;
     return PRO_TK_NO_ERROR;
 }
@@ -394,8 +459,12 @@ ProError ProUIListActivateActionSet(char*, char*, ProUIAction, ProAppData)
 ProError ProUIPushbuttonActivateActionSet(char*, char* button, ProUIAction action, ProAppData)
 { fake::Api(); fake::ui_actions[button] = action; return PRO_TK_NO_ERROR; }
 ProError ProUIPushbuttonTextSet(char*, char*, wchar_t*) { fake::Api(); return PRO_TK_NO_ERROR; }
-ProError ProUILabelTextSet(char*, char* label, wchar_t*)
-{ fake::Api(); CHECK(fake::ui_components.at(label) == PRO_UI_LABEL); return PRO_TK_NO_ERROR; }
+ProError ProUILabelTextSet(char*, char* label, wchar_t* text)
+{
+    fake::Api(); CHECK(fake::ui_components.at(label) == PRO_UI_LABEL);
+    if (std::strcmp(label, "selection_count") == 0) fake::selection_count_text = text;
+    return PRO_TK_NO_ERROR;
+}
 ProError ProUIPushbuttonEnable(char*, char* component)
 { fake::Api(); if (std::strcmp(component, "create") == 0) fake::ui_create_enabled = true; return PRO_TK_NO_ERROR; }
 ProError ProUIPushbuttonDisable(char*, char* component)
@@ -419,6 +488,12 @@ ProError ProUIDialogActivate(char* dialog, int* choice)
     const auto click = [dialog](const char* component) {
         fake::ui_actions.at(component)(dialog, const_cast<char*>(component), nullptr);
     };
+    const auto return_to_dialog_event_loop = [dialog]() {
+        if (fake::dialog_pending_action == nullptr) return;
+        ProUIAction action = fake::dialog_pending_action;
+        fake::dialog_pending_action = nullptr;
+        action(const_cast<char*>(dialog), nullptr, nullptr);
+    };
     if (fake::fail_ui_on_click)
     {
         fake::fail_ui_read = true;
@@ -437,8 +512,17 @@ ProError ProUIDialogActivate(char* dialog, int* choice)
         click("select_none"); CHECK(!fake::ui_create_enabled);
         [[fallthrough]];
     case fake::SelectionMode::Subset:
-        for (size_t row : fake::picked_rows) fake::ui_checks.at(fake::ui_ids.at(row)) = PROUI_SET;
-        click("instances"); CHECK(fake::ui_create_enabled); click("create"); break;
+        for (size_t row : fake::picked_rows)
+        {
+            // Creo 8 reports list selection before StateGet exposes the toggled checkbox.
+            click("instances");
+            fake::ui_checks.at(fake::ui_ids.at(row)) = PROUI_SET;
+            return_to_dialog_event_loop();
+        }
+        CHECK(fake::selection_count_text == L"Selected: " +
+            std::to_wstring(fake::picked_rows.size()) + L" / " +
+            std::to_wstring(fake::ui_ids.size()));
+        CHECK(fake::ui_create_enabled); click("create"); break;
     case fake::SelectionMode::Empty:
         // Even if Enter invokes a disabled default action, zero checks never means "all".
         click("create"); CHECK(!fake::ui_exited); CHECK(!fake::pending_action);
@@ -636,10 +720,13 @@ int main()
         fake::reenter_selector = true;
         fake::Run();
         CHECK(fake::saved == std::vector<std::wstring>({L"PANEL_2", L"PANEL_4"}));
+        CHECK(fake::pdf_exports == std::vector<std::wstring>({
+            L"C:\\selected_pdf_output\\PANEL_2.pdf",
+            L"C:\\selected_pdf_output\\PANEL_4.pdf"}));
         CHECK(fake::retrieve_count == 4);
         CHECK(fake::ui_open_count == 1 && fake::ui_destroy_count == 1);
         CHECK(fake::ui_resource_attempts == 0);
-        puts("PASS selected subset only; family order, automatic flat pairs, modal re-entry guard");
+        puts("PASS manual checkbox pre-commit callbacks refresh count; selected subset and family order");
         puts("PASS programmatic dialog works when all resource-file loads fail");
 
         fake::Reset(5);
@@ -658,6 +745,12 @@ int main()
         }
         fake::Reset(0); fake::Run(); CHECK(fake::ui_open_count == 0);
         puts("PASS cancel, window close, empty selection and empty family: no drawings or retrieval");
+
+        fake::Reset(5); fake::cancel_pdf_directory = true; fake::Run();
+        CHECK(fake::saved.empty() && fake::pdf_exports.empty() && fake::retrieve_count == 0);
+        fake::Reset(5); fake::fail_pdf_options = true; fake::Run();
+        CHECK(fake::saved.empty() && fake::pdf_exports.empty() && fake::retrieve_count == 0);
+        puts("PASS PDF folder cancellation and options failure abort before retrieving models");
 
         for (bool* failure : {&fake::fail_ui_create, &fake::fail_ui_activate, &fake::fail_ui_read,
                 &fake::fail_ui_set, &fake::mixed_ui_state, &fake::fail_ui_on_click, &fake::fail_ui_component})
@@ -724,14 +817,21 @@ int main()
         fake::absent_flat = L"PANEL_2_FLAT";
         fake::Run();
         CHECK(fake::saved.size() == 2);
+        CHECK(fake::pdf_exports.size() == 2);
         CHECK(fake::retrieve_count == 4);
         puts("PASS missing flat skipped before retrieval, later instances continue");
+
+        fake::Reset(3); fake::fail_pdf_export = true; fake::Run();
+        CHECK(fake::saved.size() == 3 && fake::pdf_exports.empty());
+        CHECK(fake::LoadedDrawings() == 0 && fake::retrieve_count == 6);
+        puts("PASS PDF export errors preserve saved drawings and continue the selected batch");
 
         for (bool* failure : { &fake::fail_save, &fake::fail_regen, &fake::fail_replace,
                 &fake::template_errors, &fake::fail_outline, &fake::invalid_view_handle, &fake::nan_outline })
         {
             fake::Reset(25); *failure = true; fake::Run();
             CHECK(fake::saved.empty()); CHECK(fake::LoadedDrawings() == 1);
+            CHECK(fake::pdf_exports.empty());
             CHECK(fake::retrieve_count == 2);
         }
         puts("PASS save/regen/replace/template/outline/handle/NaN errors retain drawing and stop queue");

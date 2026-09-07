@@ -27,11 +27,15 @@ Clear selection
 #
 #
 PanelDrawingsStartSelected
-Create drawings
+Create drawings and PDF
 #
 #
 PanelDrawingsCancel
 Cancel
+#
+#
+PanelDrawingsPdfFolderTitle
+PDF output folder
 #
 #
 PanelDrawingsSelectError

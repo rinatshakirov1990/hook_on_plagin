@@ -27,11 +27,15 @@ PanelDrawingsSelectNone
 #
 #
 PanelDrawingsStartSelected
-Создать чертежи
+Создать чертежи и PDF
 #
 #
 PanelDrawingsCancel
 Отмена
+#
+#
+PanelDrawingsPdfFolderTitle
+Папка для PDF
 #
 #
 PanelDrawingsSelectError

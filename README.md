@@ -1,14 +1,14 @@
 # panel_drawings
 
 Creo 8 Pro/TOOLKIT DLL that creates one drawing for each selected non-flat
-instance of the active generic panel model.
+instance of the active generic panel model and exports every new drawing to PDF.
 
 [Инструкция по использованию на русском](docs/USAGE_RU.md).
 
 ## Clone and run on another computer
 
 The repository includes the current DLL in **`bin/creo8/panel_drawings.dll`**,
-including instance selection. A normal `git clone` downloads it along with the
+including instance selection and PDF export. A normal `git clone` downloads it along with the
 code, messages, test model, template and example drawings. Compilation is optional.
 
 ```text
@@ -26,7 +26,7 @@ Verified in Creo 8.0.12.0: five supplied instances processed successfully in
 26.544 seconds, with the user confirming the resulting drawings. The checked
 model, template and outputs are preserved in [examples/hook_on](examples/hook_on/README.md).
 That earlier verified DLL remains in the GitHub release `creo8-bounded-zones-v2`.
-The current bundled DLL adds the selector; its checksum and precise validation
+The current bundled DLL adds instance selection and PDF export; its checksum and precise validation
 status are in [bin/creo8/build-info.json](bin/creo8/build-info.json).
 
 ## Required model and template setup
@@ -50,11 +50,17 @@ FLAT_SUFFIX _FLAT
 ```
 
 The command opens a check-list of normal instances, initially unchecked. Choose
-individual instances or use **Select all**, then click **Create drawings**.
+individual instances or use **Select all**, then click **Create drawings and PDF**.
 **Clear selection** unchecks every row; **Cancel** or the window close button
 returns without retrieving models or creating drawings. Flat rows are hidden;
 the matching flat model is retrieved automatically for each chosen instance.
 The selected count is shown, and creation is disabled while it is zero.
+
+After confirming the instances, choose the PDF output folder in Creo's standard
+directory browser. Cancelling that browser stops the command before any models
+are retrieved. The folder is selected once per batch. Each successful drawing
+save is followed by a 2D PDF export named `<instance>.pdf`; the PDF viewer is not
+opened automatically.
 
 The selector creates its controls directly through the Creo 8 API; it does not
 load a `.res` file. Translated strings are in `text/russian/panel_drawings.txt`
@@ -64,10 +70,10 @@ operation. The published
 `creo8-bounded-zones-v2` release predates this selector.
 
 The plugin first collects only instance names, and starts work only after the
-choice is confirmed and the dialog is destroyed. It processes selected instances
+choice and PDF folder are confirmed. It processes selected instances
 in family-table order, one normal/flat pair at a time: create `<instance>.drw`, activate its window, replace
-the two template models, fit the views, and save in the current Creo working
-directory. It then returns to the source model, closes and erases the generated
+the two template models, fit the views, save in the current Creo working
+directory, and export PDF to the selected folder. It then returns to the source model, closes and erases the generated
 drawing, and erases the two instances only if this job loaded them. Each erase
 finishes through the Creo event loop before the next operation begins.
 
@@ -76,6 +82,8 @@ retrieving models. Previously loaded instances are kept. Missing flat states
 are reported and skipped. Template, layout, or save errors stop the batch and
 retain the incomplete drawing in session for inspection; it is not saved as a
 successful result. A cleanup failure stops the batch before it loads more models.
+A PDF export error is logged and the batch continues because the Creo drawing is
+already saved.
 
 ## View fitting
 
@@ -142,7 +150,9 @@ CREATE_ERROR
 REGEN_OR_SAVE_ERROR
 ```
 
-`BATCH_BEGIN`/`BATCH_END` record the source, output directory, counters and elapsed
+Each PDF attempt adds `PDF_EXPORTED` or `PDF_EXPORT_ERROR`. `BATCH_BEGIN` records
+both output directories, while `BATCH_END` includes `pdf_exported` and `pdf_failed`.
+Both records include counters and elapsed
 time. `ITEM_BEGIN`/`ITEM_END`, `TIMING`, `REGEN`, and `CLEANUP` show progress and API
 statuses. `MEMORY` reports process private memory and working set between items.
 Flat rows are excluded from the job count. All Toolkit calls run on Creo's thread;

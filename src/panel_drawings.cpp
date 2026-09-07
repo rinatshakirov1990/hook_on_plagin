@@ -12,6 +12,7 @@
 #include <ProMessage.h>
 #include <ProModelitem.h>
 #include <ProParameter.h>
+#include <ProPDF.h>
 #include <ProSheetmetal.h>
 #include <ProSolid.h>
 #include <ProTKRunTime.h>
@@ -110,12 +111,16 @@ struct DrawingBatch
     ProMdlType generic_type = PRO_MDL_UNUSED;
     std::wstring generic_name;
     std::wstring working_directory;
+    std::wstring pdf_directory;
+    ProPDFOptions pdf_options = nullptr;
     std::vector<std::wstring> names;
     size_t index = 0;
     DrawingJob job;
     BatchPhase phase = BatchPhase::Create;
     int source_window = -1;
     int created = 0;
+    int pdf_exported = 0;
+    int pdf_failed = 0;
     int skipped = 0;
     int failed = 0;
     bool callback_pending = false;
@@ -124,7 +129,11 @@ struct DrawingBatch
     FILE* log = nullptr;
     Clock::time_point started = Clock::now();
 
-    ~DrawingBatch() { if (log != nullptr) fclose(log); }
+    ~DrawingBatch()
+    {
+        if (pdf_options != nullptr) ProPDFoptionsFree(pdf_options);
+        if (log != nullptr) fclose(log);
+    }
 };
 
 std::unique_ptr<DrawingBatch> g_batch;
@@ -1134,6 +1143,58 @@ bool DrawingFileExists(const std::wstring& directory, const std::wstring& name)
     return found;
 }
 
+bool ConfigurePdfExport(DrawingBatch* batch)
+{
+    if (batch == nullptr) return false;
+    ProError err = ProPDFoptionsAlloc(&batch->pdf_options);
+    if (err == PRO_TK_NO_ERROR)
+        err = ProPDFoptionsBoolpropertySet(batch->pdf_options,
+            PRO_PDFOPT_LAUNCH_VIEWER, PRO_B_FALSE);
+    if (err == PRO_TK_NO_ERROR)
+        err = ProPDFoptionsIntpropertySet(batch->pdf_options,
+            PRO_PDFOPT_EXPORT_MODE, PRO_PDF_2D_DRAWING);
+    Log(batch->log, "PDF_OPTIONS status=%d\n", err);
+    if (err == PRO_TK_NO_ERROR) return true;
+    if (batch->pdf_options != nullptr)
+    {
+        ProPDFoptionsFree(batch->pdf_options);
+        batch->pdf_options = nullptr;
+    }
+    return false;
+}
+
+void ExportCurrentDrawingToPdf(DrawingBatch& batch, DrawingJob& job)
+{
+    std::wstring output_path = batch.pdf_directory;
+    if (!output_path.empty() && output_path.back() != L'\\' && output_path.back() != L'/')
+        output_path += L'\\';
+    output_path += job.drawing_name + L".pdf";
+
+    ProError err = PRO_TK_BAD_INPUTS;
+    const auto started = Clock::now();
+    if (output_path.size() < PRO_PATH_SIZE)
+    {
+        ProPath output_file = {};
+        CopyWide(output_file, output_path);
+        err = ProPDFExport(reinterpret_cast<ProMdl>(job.drawing), output_file,
+            batch.pdf_options);
+    }
+    Log(batch.log, "TIMING pdf seconds=%.3f status=%d output=%S\n",
+        ElapsedSeconds(started), err, output_path.c_str());
+    if (err == PRO_TK_NO_ERROR)
+    {
+        ++batch.pdf_exported;
+        Log(batch.log, "PDF_EXPORT instance=%S result=PDF_EXPORTED output=%S toolkit_status=%d\n",
+            job.drawing_name.c_str(), output_path.c_str(), err);
+    }
+    else
+    {
+        ++batch.pdf_failed;
+        Log(batch.log, "PDF_EXPORT instance=%S result=PDF_EXPORT_ERROR output=%S toolkit_status=%d\n",
+            job.drawing_name.c_str(), output_path.c_str(), err);
+    }
+}
+
 void DrawingBatchAction(char*, char*, ProAppData);
 
 void FinishBatch(const char* reason)
@@ -1151,12 +1212,14 @@ void FinishBatch(const char* reason)
         g_batch->callback_pending = false;
     }
     Log(g_batch->log,
-        "BATCH_END reason=%s created=%d skipped=%d failed=%d processed=%zu total=%zu seconds=%.3f\n",
-        reason, g_batch->created, g_batch->skipped, g_batch->failed,
+        "BATCH_END reason=%s created=%d pdf_exported=%d pdf_failed=%d skipped=%d failed=%d processed=%zu total=%zu seconds=%.3f\n",
+        reason, g_batch->created, g_batch->pdf_exported, g_batch->pdf_failed,
+        g_batch->skipped, g_batch->failed,
         g_batch->index, g_batch->names.size(), ElapsedSeconds(g_batch->started));
     LogMemory(g_batch->log);
-    ProTKPrintf("Panel drawings: %s; created=%d skipped=%d failed=%d. See panel_drawings.log\n",
-        reason, g_batch->created, g_batch->skipped, g_batch->failed);
+    ProTKPrintf("Panel drawings: %s; created=%d PDF=%d PDF errors=%d skipped=%d failed=%d. See panel_drawings.log\n",
+        reason, g_batch->created, g_batch->pdf_exported, g_batch->pdf_failed,
+        g_batch->skipped, g_batch->failed);
     g_batch.reset();
 }
 
@@ -1384,6 +1447,7 @@ void LayoutCurrentDrawing()
     }
     ++batch.created;
     LogResult(batch.log, job.drawing_name, "DRAWING_CREATED");
+    ExportCurrentDrawingToPdf(batch, job);
     job.layouts.clear();
     job.activation_attempts = 1;
     ActivateForPhase(batch.source_window, BatchPhase::ReturnToSource);
@@ -1581,6 +1645,7 @@ struct InstanceSelection
     bool failed = false;
     bool closing = false;
     bool updating = false;
+    bool refresh_pending = false;
 };
 
 // Callbacks consult this pointer instead of holding a borrowed stack address in
@@ -1613,6 +1678,38 @@ void ShowSelectionError(ProError status, FILE* log)
     const ProError display_err = ProUIMessageDialogDisplay(PROUIMESSAGE_ERROR, title.data(),
         message.data(), buttons, PRO_UI_MESSAGE_OK, &choice);
     Log(log, "SELECTION_ERROR notification status=%d\n", display_err);
+}
+
+bool ChoosePdfDirectory(
+    const std::wstring& default_directory,
+    std::wstring* selected_directory,
+    FILE* log)
+{
+    if (selected_directory == nullptr || default_directory.size() >= PRO_PATH_SIZE)
+        return false;
+
+    ProName dialog_title = {};
+    ProPath default_path = {};
+    ProPath selected_path = {};
+    CopyWide(dialog_title,
+        SelectionText("PanelDrawingsPdfFolderTitle", L"Select PDF folder"));
+    CopyWide(default_path, default_directory);
+    const ProError err = ProDirectoryChoose(dialog_title, nullptr, nullptr,
+        default_path, selected_path);
+    if (err == PRO_TK_USER_ABORT)
+    {
+        Log(log, "PDF_DIRECTORY_CANCELLED\n");
+        return false;
+    }
+    if (err != PRO_TK_NO_ERROR || selected_path[0] == L'\0')
+    {
+        Log(log, "PDF_DIRECTORY_ERROR status=%d\n", err);
+        ProTKPrintf("Panel drawings: cannot select PDF output folder; see panel_drawings.log\n");
+        return false;
+    }
+    *selected_directory = selected_path;
+    Log(log, "PDF_DIRECTORY_SELECTED directory=%S\n", selected_path);
+    return true;
 }
 
 bool SelectionUiCheck(ProError status, const char* operation, FILE* log)
@@ -1697,6 +1794,52 @@ ProError UpdateSelectionDisplay(InstanceSelection& state)
     if (label_err != PRO_TK_NO_ERROR) return label_err;
     return state.selected.empty() ? ProUIPushbuttonDisable(kSelectionDialog, kCreateButton) :
         ProUIPushbuttonEnable(kSelectionDialog, kCreateButton);
+}
+
+void ExitInstanceSelection(bool accept);
+
+void RefreshInstanceSelection(char*, char*, ProAppData)
+{
+    if (g_active_selection == nullptr) return;
+    InstanceSelection& state = *g_active_selection;
+    state.refresh_pending = false;
+    if (state.closing || state.updating) return;
+    try
+    {
+        const ProError err = UpdateSelectionDisplay(state);
+        if (err != PRO_TK_NO_ERROR)
+        {
+            state.failed = true;
+            Log(state.log, "SELECTION_ERROR deferred refresh status=%d\n", err);
+            ExitInstanceSelection(false);
+        }
+    }
+    catch (...)
+    {
+        state.failed = true;
+        Log(state.log, "SELECTION_ERROR deferred refresh C++ exception\n");
+        ExitInstanceSelection(false);
+    }
+}
+
+void InstanceSelectionChanged(char*, char*, ProAppData)
+{
+    if (g_active_selection == nullptr) return;
+    InstanceSelection& state = *g_active_selection;
+    if (state.closing || state.updating || state.refresh_pending) return;
+    // Creo 8 invokes the list select callback before the new check state is
+    // observable through ProUIListStateGet. Read it after returning to the UI
+    // event loop so the counter and Create button reflect the user's click.
+    const ProError err = ProUIDialogAppActionSet(kSelectionDialog,
+        RefreshInstanceSelection, nullptr);
+    if (err == PRO_TK_NO_ERROR)
+    {
+        state.refresh_pending = true;
+        return;
+    }
+    state.failed = true;
+    Log(state.log, "SELECTION_ERROR schedule deferred refresh status=%d\n", err);
+    ExitInstanceSelection(false);
 }
 
 void ExitInstanceSelection(bool accept)
@@ -1813,8 +1956,8 @@ bool ChooseInstances(const std::vector<std::wstring>& candidates, std::vector<st
             !check(ProUIPushbuttonActivateActionSet(kSelectionDialog, const_cast<char*>(button.name),
                 std::strcmp(button.name, "cancel") == 0 ? CancelInstanceSelection : InstanceSelectionAction, nullptr), "set button callback")) return false;
     }
-    if (!check(ProUIListSelectActionSet(kSelectionDialog, kInstanceList, InstanceSelectionAction, nullptr), "set list callback") ||
-        !check(ProUIListActivateActionSet(kSelectionDialog, kInstanceList, InstanceSelectionAction, nullptr), "set list activation callback") ||
+    if (!check(ProUIListSelectActionSet(kSelectionDialog, kInstanceList, InstanceSelectionChanged, nullptr), "set list callback") ||
+        !check(ProUIListActivateActionSet(kSelectionDialog, kInstanceList, InstanceSelectionChanged, nullptr), "set list activation callback") ||
         !check(ProUIDialogCloseActionSet(kSelectionDialog, CancelInstanceSelection, nullptr), "set close callback") ||
         !check(ProUIDialogDefaultbuttonSet(kSelectionDialog, kCreateButton), "set default button") ||
         !check(UpdateSelectionDisplay(state), "initialize checked count")) return false;
@@ -1889,9 +2032,17 @@ int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
         std::vector<std::wstring> chosen;
         if (!ChooseInstances(batch->names, &chosen, batch->log)) return 0;
         batch->names = std::move(chosen);
+        if (!ChoosePdfDirectory(batch->working_directory, &batch->pdf_directory,
+                batch->log)) return 0;
+        if (!ConfigurePdfExport(batch.get()))
+        {
+            ProTKPrintf("Panel drawings: cannot initialize PDF export; see panel_drawings.log\n");
+            return 0;
+        }
         batch->started = Clock::now(); // Exclude time spent choosing instances.
-        Log(batch->log, "\nBATCH_BEGIN algorithm=%s generic=%S count=%zu directory=%S\n",
-            kLayoutVersion, batch->generic_name.c_str(), batch->names.size(), directory);
+        Log(batch->log, "\nBATCH_BEGIN algorithm=%s generic=%S count=%zu directory=%S pdf_directory=%S\n",
+            kLayoutVersion, batch->generic_name.c_str(), batch->names.size(), directory,
+            batch->pdf_directory.c_str());
         LogMemory(batch->log);
         g_batch = std::move(batch);
         ScheduleBatch(BatchPhase::Create);
