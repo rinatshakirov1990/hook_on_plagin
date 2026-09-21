@@ -42,3 +42,31 @@ PanelDrawingsSelectError
 Не удалось открыть окно выбора. Подробности в panel_drawings.log.
 #
 #
+PanelDrawingsLogError
+Нет доступа на запись в папку плагина: не удаётся создать panel_drawings.log.
+#
+#
+PanelDrawingsConfigError
+Проверьте имена шаблонов в файле config/panel_drawings.cfg.
+#
+#
+PanelDrawingsNeedModel
+Откройте модель Generic с семейной таблицей и запустите команду из её окна.
+#
+#
+PanelDrawingsDirectoryError
+Выберите в Creo рабочую папку с моделью и чертежом-шаблоном.
+#
+#
+PanelDrawingsNeedFamily
+Нет семейной таблицы. Откройте модель Generic с нужными исполнениями.
+#
+#
+PanelDrawingsFamilyReadError
+Не удалось прочитать семейную таблицу. Подробности в panel_drawings.log.
+#
+#
+PanelDrawingsNoInstances
+Нет основных исполнений. Проверьте таблицу и FLAT_SUFFIX в настройках плагина.
+#
+#

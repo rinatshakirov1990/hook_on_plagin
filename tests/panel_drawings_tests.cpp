@@ -1,6 +1,7 @@
 // Contract tests use the real Creo 8 headers and a deterministic Toolkit simulation.
 // They verify lifecycle/order/error handling; geometric correctness still requires Creo.
 #include "../src/panel_drawings.cpp"
+#include <ProSheetmetal.h>
 #include <map>
 #include <stdexcept>
 #include <functional>
@@ -8,6 +9,18 @@
 
 namespace fake
 {
+struct Annotation
+{
+    int view_id = 10;
+    double x = 180, y = 790;
+    double width = 15, height = 18;
+    bool displayed = true;
+    int lines = 1;
+    std::wstring text = L"&view_name";
+};
+std::vector<Annotation> annotations;
+bool fail_annotation_move = false, fail_annotation_measure = false, ignore_annotation_move = false;
+int annotation_moves = 0, annotation_data_live = 0, annotation_attach_live = 0;
 extern bool contract_failed;
 void Check(bool condition, const char* message)
 {
@@ -32,6 +45,10 @@ struct Model
     std::vector<View> views;
     std::vector<ProSolid> solids;
     bool laser_drawing = false;
+    std::vector<Annotation> laser_notes;
+    std::vector<bool> laser_symbols;
+    std::map<std::pair<ProMdl, ProType>, bool> laser_dimensions;
+    int laser_regens = 0;
 };
 std::vector<std::unique_ptr<Model>> models;
 std::map<int, ProMdl> windows;
@@ -53,6 +70,11 @@ bool contract_failed = false;
 bool fail_save = false, fail_regen = false, fail_replace = false;
 bool fail_pdf_options = false, fail_pdf_export = false, cancel_pdf_directory = false;
 bool fail_dxf_template = false, fail_dxf_export = false;
+std::string cleanup_failure;
+bool empty_laser_annotations = false;
+std::string startup_failure;
+int flat_metadata_mode = 0, flat_metadata_calls = 0;
+std::wstring last_error_message;
 bool fail_activate = false, fail_schedule = false, fail_erase = false;
 bool template_errors = false, fail_outline = false, nested_command = false;
 bool invalid_view_handle = false;
@@ -131,6 +153,10 @@ void ActiveDrawing(ProDrawing drawing)
 void Reset(int count = 25)
 {
     g_batch.reset();
+    CHECK(annotation_data_live == 0 && annotation_attach_live == 0);
+    annotations.clear();
+    fail_annotation_move = fail_annotation_measure = ignore_annotation_move = false;
+    annotation_moves = 0;
     CHECK(arrays.empty());
     models.clear(); windows.clear(); names.clear(); saved.clear(); pdf_exports.clear();
     dxf_exports.clear(); dxf_flat_models.clear(); saved_root_scales.clear();
@@ -141,6 +167,9 @@ void Reset(int count = 25)
     fail_save = fail_regen = fail_replace = fail_activate = fail_schedule = fail_erase = false;
     fail_pdf_options = fail_pdf_export = cancel_pdf_directory = false;
     fail_dxf_template = fail_dxf_export = false;
+    cleanup_failure.clear(); empty_laser_annotations = false;
+    startup_failure.clear(); flat_metadata_mode = flat_metadata_calls = 0;
+    last_error_message.clear();
     template_errors = fail_outline = nested_command = invalid_view_handle = false;
     nan_outline = false;
     hook_fixture = false;
@@ -218,7 +247,8 @@ ProError ProArrayAlloc(int count, int size, int, ProArray* array)
 ProError ProToolkitApplTextPathGet(ProPath path)
 { fake::Api(); wcscpy_s(path, PRO_PATH_SIZE, L"."); return PRO_TK_NO_ERROR; }
 ProError ProDirectoryCurrentGet(ProPath path)
-{ fake::Api(); wcscpy_s(path, PRO_PATH_SIZE, fake::working_directory.c_str()); return PRO_TK_NO_ERROR; }
+{ fake::Api(); if (fake::startup_failure == "directory") return PRO_TK_GENERAL_ERROR;
+  wcscpy_s(path, PRO_PATH_SIZE, fake::working_directory.c_str()); return PRO_TK_NO_ERROR; }
 ProError ProDirectoryChoose(ProName, ProPath*, ProName*, ProPath default_path, ProPath selected_path)
 {
     fake::Api();
@@ -230,11 +260,13 @@ ProError ProDirectoryChoose(ProName, ProPath*, ProName*, ProPath default_path, P
     return PRO_TK_NO_ERROR;
 }
 ProError ProMdlCurrentGet(ProMdl* model)
-{ fake::Api(); *model = fake::windows[fake::active_window]; return PRO_TK_NO_ERROR; }
+{ fake::Api(); if (fake::startup_failure == "current_model") return PRO_TK_E_NOT_FOUND;
+  *model = fake::windows[fake::active_window]; return PRO_TK_NO_ERROR; }
 ProError ProMdlnameInit(ProMdlName name, ProMdlfileType type, ProMdl* model)
 { fake::Api(); *model = fake::Find(name, static_cast<ProMdlType>(type)); return *model ? PRO_TK_NO_ERROR : PRO_TK_E_NOT_FOUND; }
 ProError ProMdlTypeGet(ProMdl model, ProMdlType* type)
-{ fake::Api(); *type = fake::M(model).type; return PRO_TK_NO_ERROR; }
+{ fake::Api(); if (fake::startup_failure == "model_type") return PRO_TK_GENERAL_ERROR;
+  *type = fake::M(model).type; return PRO_TK_NO_ERROR; }
 ProError ProMdlNameGet(ProMdl model, ProName name)
 { fake::Api(); wcscpy_s(name, PRO_NAME_SIZE, fake::M(model).name.c_str()); return PRO_TK_NO_ERROR; }
 ProError ProMdlExtensionGet(ProMdl, ProMdlExtension ext)
@@ -242,6 +274,7 @@ ProError ProMdlExtensionGet(ProMdl, ProMdlExtension ext)
 ProError ProMdlWindowGet(ProMdl model, int* id)
 {
     fake::Api();
+    if (fake::startup_failure == "model_window") return PRO_TK_E_NOT_FOUND;
     for (const auto& window : fake::windows) if (window.second == model) { *id = window.first; return PRO_TK_NO_ERROR; }
     return PRO_TK_E_NOT_FOUND;
 }
@@ -342,6 +375,10 @@ ProError Pro2dExport(ProImportExportFile format, ProPath output_file,
     auto& drawing = fake::M(model);
     CHECK(drawing.laser_drawing && drawing.solids.size() == 1);
     CHECK(fake::last_regenerated_model == model);
+    CHECK(drawing.laser_regens >= 2);
+    for (const auto& note : drawing.laser_notes) CHECK(!note.displayed);
+    for (bool shown : drawing.laser_symbols) CHECK(!shown);
+    for (const auto& dimension : drawing.laser_dimensions) CHECK(!dimension.second);
     const std::wstring flat_name = fake::M(reinterpret_cast<ProMdl>(drawing.solids[0])).name;
     CHECK(EndsWithName(flat_name, L"_FLAT"));
     const std::wstring normal_name = flat_name.substr(0, flat_name.size() - 5);
@@ -418,6 +455,7 @@ ProError ProUIMessageDialogDisplay(ProUIMessageType type, wchar_t*, wchar_t* mes
     CHECK(fake::arrays.at(buttons) == 1 && buttons[0] == PRO_UI_MESSAGE_OK);
     CHECK(def == PRO_UI_MESSAGE_OK);
     *choice = PRO_UI_MESSAGE_OK; ++fake::ui_error_messages;
+    fake::last_error_message = message;
     return PRO_TK_NO_ERROR;
 }
 ProError ProUIDialogDestroy(char*)
@@ -564,11 +602,15 @@ ProError ProUIDialogActivate(char* dialog, int* choice)
     return PRO_TK_NO_ERROR;
 }
 ProError ProFamtableInit(ProMdl model, ProFamtable* table)
-{ fake::Api(); CHECK(model == fake::generic); *table = {}; return PRO_TK_NO_ERROR; }
-ProError ProFamtableCheck(ProFamtable*) { fake::Api(); return PRO_TK_NO_ERROR; }
+{ fake::Api(); CHECK(model == fake::generic);
+  if (fake::startup_failure == "family_init") return PRO_TK_UNSUPPORTED;
+  *table = {}; return PRO_TK_NO_ERROR; }
+ProError ProFamtableCheck(ProFamtable*)
+{ fake::Api(); return fake::startup_failure == "family_check" ? PRO_TK_EMPTY : PRO_TK_NO_ERROR; }
 ProError ProFamtableInstanceVisit(ProFamtable* table, ProFamtableInstanceAction visit, ProFamtableInstanceFilter, ProAppData data)
 {
     fake::Api();
+    if (fake::startup_failure == "family_visit") return PRO_TK_GENERAL_ERROR;
     for (const auto& name : fake::names)
         for (const auto& suffix : { L"", L"_FLAT" })
         {
@@ -582,7 +624,12 @@ ProError ProFamtableInstanceVisit(ProFamtable* table, ProFamtableInstanceAction 
 ProError ProFaminstanceInit(ProName name, ProFamtable* table, ProFaminstance* instance)
 { fake::Api(); if (SameName(name, fake::absent_flat)) return PRO_TK_E_NOT_FOUND; CopyWide(instance->name, name); instance->famtab = *table; return PRO_TK_NO_ERROR; }
 ProError ProFaminstanceIsFlatState(ProFaminstance* instance, ProBoolean* flat)
-{ fake::Api(); *flat = EndsWithName(instance->name, L"_FLAT") ? PRO_B_TRUE : PRO_B_FALSE; return PRO_TK_NO_ERROR; }
+{
+    fake::Api(); ++fake::flat_metadata_calls;
+    if (fake::flat_metadata_mode == 2) return PRO_TK_BAD_CONTEXT;
+    *flat = (fake::flat_metadata_mode == 1 || EndsWithName(instance->name, L"_FLAT")) ? PRO_B_TRUE : PRO_B_FALSE;
+    return PRO_TK_NO_ERROR;
+}
 ProError ProFaminstanceMdlGet(ProFaminstance* instance, ProMdl* model)
 { fake::Api(); *model = fake::Find(instance->name, PRO_MDL_PART); return *model ? PRO_TK_NO_ERROR : PRO_TK_E_NOT_FOUND; }
 ProError ProFaminstanceRetrieve(ProFaminstance* instance, ProMdl* model)
@@ -610,6 +657,15 @@ ProError ProDrawingFromTemplateCreate(ProMdlName name, ProMdlName template_name,
         const ProMdl flat = fake::Find(model_data->name, PRO_MDL_PART);
         CHECK(flat != nullptr);
         data.laser_drawing = true;
+        if (!fake::empty_laser_annotations)
+        {
+            data.laser_notes = {{1,100,100,15,18,true,1,L"90,00"},
+                {1,200,100,15,18,true,1,L"60,00"}, {1,300,100,15,18,false,1,L"hidden"}};
+            data.laser_symbols = {true, false};
+            for (ProMdl owner : {model, flat})
+                for (ProType type : {PRO_DIMENSION, PRO_REF_DIMENSION})
+                    data.laser_dimensions[{owner, type}] = true;
+        }
         data.solids = { reinterpret_cast<ProSolid>(flat) };
         data.views = {{1, 1, 100, 100}};
         fake::dxf_flat_models.emplace_back(model_data->name);
@@ -683,9 +739,12 @@ ProError ProDrawingViewScaleSet(ProDrawing drawing, ProView view, double scale)
 ProError ProDrawingViewMove(ProDrawing drawing, ProView view, ProVector move)
 {
     fake::Api(); fake::ActiveDrawing(drawing);
+    if (fake::fail_annotation_move && !fake::annotations.empty()) return PRO_TK_GENERAL_ERROR;
     auto& current = fake::V(view);
     if (current.type == PRO_VIEW_PROJECTION) CHECK(std::abs(move[0]) < 0.1);
     current.x += move[0]; current.y += move[1];
+    for (auto& note : fake::annotations) if (note.view_id == current.id && !fake::ignore_annotation_move)
+    { note.x += move[0]; note.y += move[1]; ++fake::annotation_moves; }
     for (auto& child : fake::M(reinterpret_cast<ProMdl>(drawing)).views)
         if (child.parent_id == current.id && child.type == PRO_VIEW_PROJECTION) child.x += move[0];
     return PRO_TK_NO_ERROR;
@@ -702,6 +761,9 @@ ProError ProDwgSheetRegenerate(ProDrawing drawing, int sheet)
     CHECK(fake::M(reinterpret_cast<ProMdl>(drawing)).sheet == sheet);
     fake::last_regenerated_model = reinterpret_cast<ProMdl>(drawing);
     ++fake::regen_count;
+    auto& model = fake::M(reinterpret_cast<ProMdl>(drawing));
+    if (model.laser_drawing && ++model.laser_regens == 2 && fake::cleanup_failure == "regen")
+        return PRO_TK_GENERAL_ERROR;
     return fake::fail_regen ? PRO_TK_GENERAL_ERROR : PRO_TK_NO_ERROR;
 }
 ProError ProDrawingSolidsCollect(ProDrawing drawing, ProSolid** solids)
@@ -741,7 +803,79 @@ ProError ProParameterInit(ProModelitem*, ProName, ProParameter*) { return PRO_TK
 ProError ProParameterValueGet(ProParameter*, ProParamvalue*) { return PRO_TK_GENERAL_ERROR; }
 ProError ProDimensionSymbolGet(ProDimension*, ProName) { return PRO_TK_GENERAL_ERROR; }
 ProError ProDimensionValueGet(ProDimension*, double*) { return PRO_TK_GENERAL_ERROR; }
-ProError ProSolidDimensionVisit(ProSolid, ProBoolean, ProDimensionVisitAction, ProDimensionFilterAction, ProAppData) { return PRO_TK_GENERAL_ERROR; }
+ProError ProSolidDimensionVisit(ProSolid solid, ProBoolean reference, ProDimensionVisitAction action,
+    ProDimensionFilterAction filter, ProAppData data)
+{
+    fake::Api();
+    auto& active = fake::M(fake::windows[fake::active_window]);
+    if (!active.laser_drawing || fake::cleanup_failure == "model_dimensions") return PRO_TK_GENERAL_ERROR;
+    CHECK(filter == nullptr);
+    if (active.laser_dimensions.empty()) return PRO_TK_E_NOT_FOUND;
+    for (int id : {0, 1})
+    {
+        ProDimension dim = {}; dim.owner = reinterpret_cast<ProMdl>(solid);
+        dim.type = reference ? PRO_REF_DIMENSION : PRO_DIMENSION; dim.id = id;
+        const ProError err = action(&dim, PRO_TK_NO_ERROR, data);
+        if (err != PRO_TK_NO_ERROR) return err;
+    }
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingDimensionVisit(ProDrawing drawing, ProType type, ProDimensionVisitAction action,
+    ProDimensionFilterAction filter, ProAppData data)
+{
+    fake::Api(); fake::ActiveDrawing(drawing); CHECK(filter == nullptr);
+    auto& model = fake::M(reinterpret_cast<ProMdl>(drawing)); CHECK(model.laser_drawing);
+    if (fake::cleanup_failure == "drawing_dimensions") return PRO_TK_GENERAL_ERROR;
+    if (model.laser_dimensions.empty()) return PRO_TK_E_NOT_FOUND;
+    for (int id : {0, 1})
+    {
+        ProDimension dim = {}; dim.owner = reinterpret_cast<ProMdl>(drawing); dim.type = type; dim.id = id;
+        const ProError err = action(&dim, PRO_TK_NO_ERROR, data);
+        if (err != PRO_TK_NO_ERROR) return err;
+    }
+    return PRO_TK_NO_ERROR;
+}
+ProError ProAnnotationIsShown(ProAnnotation* annotation, ProDrawing drawing, ProBoolean* shown)
+{
+    fake::Api(); fake::ActiveDrawing(drawing);
+    auto& model = fake::M(reinterpret_cast<ProMdl>(drawing)); CHECK(model.laser_drawing);
+    const bool symbol = annotation->type == PRO_SYMBOL_INSTANCE;
+    if (fake::cleanup_failure == (symbol ? "read_symbol" : "read_dimension")) return PRO_TK_GENERAL_ERROR;
+    *shown = (symbol ? model.laser_symbols.at(annotation->id) :
+        annotation->id == 0 && model.laser_dimensions.at({annotation->owner, annotation->type})) ? PRO_B_TRUE : PRO_B_FALSE;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingAnnotationErase(ProDrawing drawing, ProAnnotation* annotation)
+{
+    fake::Api(); fake::ActiveDrawing(drawing);
+    auto& model = fake::M(reinterpret_cast<ProMdl>(drawing)); CHECK(model.laser_drawing);
+    CHECK(annotation->id == 0);
+    if (fake::cleanup_failure == "erase_dimension") return PRO_TK_GENERAL_ERROR;
+    model.laser_dimensions.at({annotation->owner, annotation->type}) = false;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingDtlsyminstsCollect(ProDrawing drawing, int sheet, ProDtlsyminst** symbols)
+{
+    fake::Api(); fake::ActiveDrawing(drawing); CHECK(sheet == 1);
+    auto& model = fake::M(reinterpret_cast<ProMdl>(drawing)); CHECK(model.laser_drawing);
+    if (fake::cleanup_failure == "collect_symbols") return PRO_TK_GENERAL_ERROR;
+    if (model.laser_symbols.empty()) return PRO_TK_E_NOT_FOUND;
+    std::vector<ProDtlsyminst> items;
+    for (size_t i = 0; i < model.laser_symbols.size(); ++i)
+    {
+        ProDtlsyminst item = {}; item.type = PRO_SYMBOL_INSTANCE; item.id = static_cast<int>(i);
+        item.owner = reinterpret_cast<ProMdl>(drawing); items.push_back(item);
+    }
+    fake::Array(items, symbols); return PRO_TK_NO_ERROR;
+}
+ProError ProDtlsyminstRemove(ProDtlsyminst* symbol)
+{
+    fake::Api(); fake::ActiveDrawing(reinterpret_cast<ProDrawing>(symbol->owner));
+    auto& model = fake::M(symbol->owner); CHECK(model.laser_drawing);
+    CHECK(model.laser_symbols.at(symbol->id));
+    if (fake::cleanup_failure == "remove_symbol") return PRO_TK_GENERAL_ERROR;
+    model.laser_symbols.at(symbol->id) = false; return PRO_TK_NO_ERROR;
+}
 int ProTKPrintf(const char*, ...) { fake::Api(); return 0; }
 ProError ProConfigoptSet(ProName, ProPath) { return PRO_TK_NO_ERROR; }
 ProError ProCmdActionAdd(char*, uiCmdCmdActFn, uiCmdPriority, uiCmdAccessFn, ProBoolean, ProBoolean, uiCmdCmdId*) { return PRO_TK_NO_ERROR; }
@@ -750,16 +884,223 @@ ProError ProCmdDesignate(uiCmdCmdId, ProCmdItemLabel, ProCmdLineHelp, ProCmdDesc
 ProError ProCmdIconSet(uiCmdCmdId, ProCmdItemIcon) { return PRO_TK_NO_ERROR; }
 ProError ProMenubarmenuPushbuttonAdd(ProMenuItemName, ProMenuItemName, ProMenuItemLabel, ProMenuLineHelp, ProMenuItemName, ProBoolean, uiCmdCmdId, ProFileName) { return PRO_TK_NO_ERROR; }
 
+struct AnnotationSnapshot { fake::Annotation note; ProMdl owner; };
+ProError ProDrawingSheetSizeGet(ProDrawing, int, ProPlotPaperSize*, double* width, double* height)
+{ fake::Api(); *width=420; *height=297; return PRO_TK_NO_ERROR; }
+ProError ProDrawingSheetTrfGet(ProDrawing, int, ProName, ProMatrix matrix)
+{
+    fake::Api(); memset(matrix,0,sizeof(ProMatrix));
+    matrix[0][0]=matrix[1][1]=matrix[2][2]=.42;
+    matrix[3][1]=-28.688; matrix[3][3]=1;
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDrawingSheetUnitsGet(ProDrawing, int, ProUnititem*) { fake::Api(); return PRO_TK_NO_ERROR; }
+ProError ProUnitInit(ProMdl, ProName, ProUnititem*) { fake::Api(); return PRO_TK_NO_ERROR; }
+ProError ProUnitConversionCalculate(ProUnititem*, ProUnititem*, ProUnitConversion* conversion)
+{ fake::Api(); conversion->scale=1; conversion->offset=0; return PRO_TK_NO_ERROR; }
+ProError ProDrawingDtlnotesCollect(ProDrawing drawing, ProDtlsymdef*, int sheet, ProDtlnote** notes)
+{
+    fake::Api();
+    auto& model = fake::M(reinterpret_cast<ProMdl>(drawing));
+    if (model.laser_drawing && fake::cleanup_failure == "collect_notes") return PRO_TK_GENERAL_ERROR;
+    const auto& source = model.laser_drawing ? model.laser_notes : fake::annotations;
+    if(source.empty() || sheet!=1) return PRO_TK_E_NOT_FOUND;
+    std::vector<ProDtlnote> values;
+    for(size_t i=0;i<source.size();++i) {
+        ProDtlnote note={};note.id=static_cast<int>(i);note.owner=reinterpret_cast<ProMdl>(drawing);note.type=PRO_NOTE;
+        values.push_back(note);
+    }
+    fake::Array(values,notes);return PRO_TK_NO_ERROR;
+}
+ProError ProDtlnoteDataGet(ProDtlnote* note, ProDtlsymdef*, ProDisplayMode mode, ProDtlnotedata* data)
+{
+    fake::Api(); CHECK(mode==PRODISPMODE_SYMBOLIC);
+    auto& model = fake::M(note->owner);
+    if (model.laser_drawing && fake::cleanup_failure == "read_note") return PRO_TK_GENERAL_ERROR;
+    const auto& source = model.laser_drawing ? model.laser_notes : fake::annotations;
+    *data=reinterpret_cast<ProDtlnotedata>(new AnnotationSnapshot{source.at(note->id),note->owner});
+    ++fake::annotation_data_live;return PRO_TK_NO_ERROR;
+}
+ProError ProDtlnotedataFree(ProDtlnotedata data)
+{ delete reinterpret_cast<AnnotationSnapshot*>(data);--fake::annotation_data_live;return PRO_TK_NO_ERROR; }
+ProError ProDtlnotedataIsDisplayed(ProDtlnotedata data, ProBoolean* displayed)
+{ *displayed=reinterpret_cast<AnnotationSnapshot*>(data)->note.displayed?PRO_B_TRUE:PRO_B_FALSE;return PRO_TK_NO_ERROR; }
+ProError ProDtlnoteRemove(ProDtlnote* note)
+{
+    fake::Api(); fake::ActiveDrawing(reinterpret_cast<ProDrawing>(note->owner));
+    auto& model = fake::M(note->owner); CHECK(model.laser_drawing);
+    CHECK(model.laser_notes.at(note->id).displayed);
+    if (fake::cleanup_failure == "remove_note") return PRO_TK_GENERAL_ERROR;
+    model.laser_notes.at(note->id).displayed = false; return PRO_TK_NO_ERROR;
+}
+ProError ProDtlnotedataAttachmentGet(ProDtlnotedata data, ProDtlattach* attachment)
+{
+    *attachment=reinterpret_cast<ProDtlattach>(new AnnotationSnapshot(*reinterpret_cast<AnnotationSnapshot*>(data)));
+    ++fake::annotation_attach_live;return PRO_TK_NO_ERROR;
+}
+ProError ProDtlattachFree(ProDtlattach attachment)
+{ delete reinterpret_cast<AnnotationSnapshot*>(attachment);--fake::annotation_attach_live;return PRO_TK_NO_ERROR; }
+ProError ProDtlattachGet(ProDtlattach attachment, ProDtlattachType* type, ProView* view, ProVector point, ProSelection* reference)
+{
+    auto& item=*reinterpret_cast<AnnotationSnapshot*>(attachment);
+    *type=PRO_DTLATTACHTYPE_FREE;*view=nullptr;*reference=nullptr;
+    point[0]=item.note.x;point[1]=item.note.y;point[2]=0;
+    if(item.note.view_id!=0) CHECK(ProDrawingViewInit(reinterpret_cast<ProDrawing>(item.owner),item.note.view_id,view)==PRO_TK_NO_ERROR);
+    return PRO_TK_NO_ERROR;
+}
+ProError ProDtlnotedataLinesCollect(ProDtlnotedata data, ProDtlnoteline** lines)
+{
+    std::vector<ProDtlnoteline> values(reinterpret_cast<AnnotationSnapshot*>(data)->note.lines,nullptr);
+    fake::Array(values,lines);return PRO_TK_NO_ERROR;
+}
+ProError ProDtlnoteLineEnvelopeGet(ProDtlnote* note, int line, ProVector points[4])
+{
+    if(fake::fail_annotation_measure) return PRO_TK_GENERAL_ERROR;
+    auto& item=fake::annotations.at(note->id);
+    const double x=item.x, y=item.y-line*item.height;
+    // Deliberately rotate corner order, so implementations must inspect all 4.
+    double corners[4][2]={{x+item.width,y},{x+item.width,y-item.height},{x,y},{x,y-item.height}};
+    for(int i=0;i<4;++i){points[i][0]=corners[i][0];points[i][1]=corners[i][1];points[i][2]=0;}
+    return PRO_TK_NO_ERROR;
+}
+
+void TestAnnotationFrame()
+{
+    auto drawing=[]() {
+        fake::Reset(0);
+        ProMdl mdl=fake::Add(L"ANNOTATION_TEST",PRO_MDL_DRAWING);
+        fake::M(mdl).views={{10,1,300,400,80,40},
+            {11,1,300,280,80,40,1,1,1,PRO_VIEW_PROJECTION,10},
+            {12,1,500,220,80,40,1,1,1,PRO_VIEW_DETAIL,10}};
+        fake::windows[1]=mdl;
+        fake::annotations={{10,180,790,15,18,true,2,L"&view_name"}};
+        return reinterpret_cast<ProDrawing>(mdl);
+    };
+    ProDrawing drw=drawing();
+    auto before=fake::M(reinterpret_cast<ProMdl>(drw)).views;
+    CHECK(drawing_annotations::Fit(drw,1,{12,11,10},nullptr)); // Children deliberately precede parent.
+    CHECK(fake::annotation_moves==1);
+    CHECK(fake::annotations[0].text==L"&view_name");
+    CHECK(fake::annotations[0].y*.42-28.688 <=277.001);
+    const auto& after=fake::M(reinterpret_cast<ProMdl>(drw)).views;
+    double dy=after[0].y-before[0].y;
+    CHECK(dy<0);
+    for(size_t i=0;i<after.size();++i) {
+        CHECK(std::abs(after[i].y-before[i].y-(i==0?dy:0))<.001);
+        CHECK(std::abs(after[i].x-before[i].x)<.001);
+        CHECK(after[i].scale==before[i].scale);
+    }
+    CHECK(drawing_annotations::Fit(drw,1,{10,11,12},nullptr));
+    CHECK(fake::annotation_moves==1); // Repeated calls leave fitted layout unchanged.
+    CHECK(fake::arrays.empty() && fake::annotation_data_live==0 && fake::annotation_attach_live==0);
+    puts("PASS detail callouts inside frame; unaffected views, scale and symbolic references preserved");
+
+    for(auto position : {std::pair<double,double>{20,400},{990,400},{300,60}}) {
+        drw=drawing();fake::annotations[0].x=position.first;fake::annotations[0].y=position.second;
+        CHECK(drawing_annotations::Fit(drw,1,{10,11,12},nullptr));
+        const auto& note=fake::annotations[0];
+        CHECK(note.x*.42>=21.999 && (note.x+note.width)*.42<=413.001);
+        CHECK((note.y-2*note.height)*.42-28.688>=6.999 && note.y*.42-28.688<=277.001);
+    }
+    drw=drawing(); fake::annotations[0].view_id=0; // Background note outside sheet.
+    CHECK(drawing_annotations::Fit(drw,1,{10,11,12},nullptr)); CHECK(fake::annotation_moves==0);
+    drw=drawing(); fake::annotations[0].displayed=false;
+    CHECK(drawing_annotations::Fit(drw,1,{10,11,12},nullptr)); CHECK(fake::annotation_moves==0);
+    puts("PASS all frame edges and multiline envelopes; background and hidden notes excluded");
+
+    for(int failure=0;failure<4;++failure) {
+        drw=drawing();
+        if(failure==0) fake::fail_annotation_measure=true;
+        if(failure==1) fake::fail_annotation_move=true;
+        if(failure==2) fake::ignore_annotation_move=true;
+        if(failure==3) fake::annotations[0].width=2000;
+        CHECK(!drawing_annotations::Fit(drw,1,{10,11,12},nullptr));
+        CHECK(fake::arrays.empty() && fake::annotation_data_live==0 && fake::annotation_attach_live==0);
+    }
+    drw=drawing();fake::M(reinterpret_cast<ProMdl>(drw)).views[1].y=320;
+    CHECK(!drawing_annotations::Fit(drw,1,{10,11,12},nullptr)); // Would collide after correction.
+    fake::Reset(3);fake::annotations={{10,180,790,2000,18,true,1,L"&view_name"}};
+    fake::Run();
+    CHECK(fake::saved.empty() && fake::pdf_exports.empty() && fake::dxf_exports.empty());
+    CHECK(fake::LoadedDrawings()==1 && fake::retrieve_count==2);
+    puts("PASS annotation errors, collisions and oversized views prevent save/export and retain the drawing");
+}
+
+void TestReadableScales()
+{
+    const auto ratio = [](double limit, double denominator) {
+        CHECK(std::abs(ReadableScaleAtMost(limit) - 1.0 / denominator) < 1e-12);
+    };
+    ratio(0.034, 30); // Formerly 1:40: 1:30 is 33% larger and still fits.
+    ratio(0.0301, 35); // Prefer a round denominator to 1:34 with a small size loss.
+    ratio(0.067, 15); // A familiar ratio missing from decimal-factor rounding.
+    ratio(0.014, 75);
+    ratio(0.126, 8);  // Do not halve the view to reach 1:10.
+    ratio(0.115, 10); // Prefer 1:10 over 1:9 when the loss is only 10%.
+    ratio(0.41, 2.5);
+    ratio(0.499, 2.5);
+    ratio(0.099, 11); // 1:10 does not fit: never round upward across a real limit.
+    ratio(0.1 * (1.0 - 1e-12), 10); // Ignore floating-point measurement noise.
+    CHECK(ReadableScaleAtMost(1.0) == 1.0);
+    CHECK(ReadableScaleAtMost(2.7) == 2.5);
+    CHECK(ReadableScaleAtMost(6.1) == 6.0);
+    for (double invalid : {0.0, -1.0, std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::quiet_NaN()}) CHECK(ReadableScaleAtMost(invalid) == 0.0);
+    double previous = 0;
+    for (int i = 0; i <= 12000; ++i)
+    {
+        const double limit = std::pow(10.0, -6.0 + i / 2000.0);
+        const double chosen = ReadableScaleAtMost(limit);
+        CHECK(chosen > 0 && chosen <= limit * (1.0 + 1e-10));
+        CHECK(chosen >= previous - 1e-12);
+        CHECK(chosen >= (0.9 - 1e-10) / std::ceil(1.0 / limit));
+        const double denominator = 1.0 / chosen;
+        CHECK(std::abs(denominator - std::round(denominator)) < 1e-7 ||
+            std::abs(denominator - 2.5) < 1e-10);
+        previous = chosen;
+    }
+    CHECK(ScaleRatio(1.0 / 30.0) == "1:30");
+    CHECK(ScaleRatio(0.4) == "1:2.5");
+    CHECK(ScaleRatio(2.5) == "2.5:1");
+    puts("PASS readable ratios: fitting bounds, familiar scales, integer fallback and monotonic selection");
+}
+
 int main()
 {
     try
     {
+        TestReadableScales();
+        TestAnnotationFrame();
         CreateDirectoryW(L"x64\\Tests\\runtime", nullptr);
         CreateDirectoryW(L"x64\\Tests\\runtime\\config", nullptr);
         FILE* config = nullptr;
         CHECK(_wfopen_s(&config, L"x64\\Tests\\runtime\\config\\panel_drawings.cfg", L"w") == 0);
         fputs("TEMPLATE TEST_TEMPLATE\nDXF_TEMPLATE FLAT_TO_DXF\nFLAT_SUFFIX _FLAT\n", config);
         fclose(config);
+        for (const char* failure : {"current_model", "model_type", "model_window", "directory",
+                "family_init", "family_check", "family_visit"})
+        {
+            fake::Reset(3); fake::startup_failure = failure; fake::Run();
+            CHECK(fake::ui_error_messages == 1 && !fake::last_error_message.empty());
+            CHECK(fake::ui_open_count == 0 && fake::retrieve_count == 0 && fake::saved.empty());
+            CHECK(fake::arrays.empty() && !g_batch && !g_command_running);
+        }
+        fake::Reset(3); fake::M(fake::generic).type = PRO_MDL_DRAWING; fake::Run();
+        CHECK(fake::ui_error_messages == 1 && fake::last_error_message.find(L"model window") != std::wstring::npos);
+        CHECK(fake::ui_open_count == 0 && fake::retrieve_count == 0);
+        fake::Reset(0); fake::Run();
+        CHECK(fake::ui_error_messages == 1 && fake::last_error_message.find(L"FLAT_SUFFIX") != std::wstring::npos);
+        puts("PASS startup failures and empty candidate lists show actionable messages without loading models");
+
+        for (int metadata : {1, 2})
+        {
+            fake::Reset(12); fake::flat_metadata_mode = metadata; fake::Run();
+            CHECK(fake::saved.size() == 12 && fake::dxf_exports.size() == 12);
+            CHECK(fake::ui_error_messages == 0 && fake::flat_metadata_calls == 0);
+            CHECK(fake::retrieve_count == 24);
+            for (const auto& name : fake::saved) CHECK(!EndsWithName(name, L"_FLAT"));
+        }
+        puts("PASS folded rows marked flat by Creo and ordinary family pairs remain selectable by suffix");
         fake::Reset(5);
         fake::selection_mode = fake::SelectionMode::Subset;
         fake::picked_rows = {3, 1};
@@ -825,8 +1166,8 @@ int main()
         CHECK(fake::max_drawings == 1);
         CHECK(fake::max_windows == 2);
         CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_600_300") - 0.2) < 1e-8);
-        CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_600_600") - 0.1) < 1e-8);
-        CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_4500_3000") - 0.025) < 1e-8);
+        CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_600_600") - 1.0 / 7.0) < 1e-8);
+        CHECK(std::abs(fake::saved_root_scales.at(L"HOOK_ON_4500_3000") - 1.0 / 35.0) < 1e-8);
         puts("PASS real-template regression: all 5 sizes saved with clearances and projection alignment");
 
         fake::Reset(0);
@@ -852,7 +1193,7 @@ int main()
         CHECK(fake::LoadedDrawings() == 0);
         CHECK(fake::windows.size() == 1);
         CHECK(fake::retrieve_count == 200);
-        CHECK(fake::regen_count == 700); // 600 layout passes plus one DXF-sheet pass per item.
+        CHECK(fake::regen_count == 800); // 600 layout passes plus DXF before/after cleanup per item.
         for (const auto& model : fake::models)
             CHECK(!model->loaded || model.get() == reinterpret_cast<fake::Model*>(fake::generic) ||
                 model.get() == reinterpret_cast<fake::Model*>(fake::generic_flat));
@@ -891,6 +1232,19 @@ int main()
         CHECK(fake::saved.size() == 3 && fake::pdf_exports.size() == 3);
         CHECK(fake::dxf_exports.empty() && fake::LoadedDrawings() == 0);
         puts("PASS DXF template/export errors keep DRW/PDF results and continue cleanup");
+
+        fake::Reset(3); fake::empty_laser_annotations = true; fake::Run();
+        CHECK(fake::dxf_exports.size() == 3 && fake::LoadedDrawings() == 0);
+        for (const char* failure : {"collect_notes", "read_note", "remove_note", "collect_symbols",
+                "read_symbol", "remove_symbol", "drawing_dimensions", "model_dimensions",
+                "read_dimension", "erase_dimension", "regen"})
+        {
+            fake::Reset(3); fake::cleanup_failure = failure; fake::Run();
+            CHECK(fake::saved.size() == 3 && fake::pdf_exports.size() == 3);
+            CHECK(fake::dxf_exports.empty() && fake::LoadedDrawings() == 0 && fake::arrays.empty());
+            CHECK(fake::annotation_data_live == 0);
+        }
+        puts("PASS clean DXF notes/symbols/drawing and model dimensions; failures prevent dirty export and continue batch");
 
         for (bool* failure : { &fake::fail_save, &fake::fail_regen, &fake::fail_replace,
                 &fake::template_errors, &fake::fail_outline, &fake::invalid_view_handle, &fake::nan_outline })

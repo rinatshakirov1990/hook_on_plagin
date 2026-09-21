@@ -1,17 +1,24 @@
 ﻿{
     "target":  "Creo Parametric 8.0.12.0 / Windows x64",
-    "layout_algorithm":  "bounded_zones_v2",
+    "layout_algorithm":  "bounded_zones_v4_readable_scales",
     "instance_selection":  "programmatic_checklist_v2",
     "pdf_export":  "ProDirectoryChoose + ProPDFExport (2D, viewer disabled)",
-    "dxf_export":  "flat_to_dxf + matching _FLAT model + Pro2dExport current sheet to model space",
-    "dll_sha256":  "358DCCE5033D15FEFBD75B1C6107C48DF9CB815FCC9EA2A19C9515EFD4143C8D",
+    "dxf_export":  "flat_to_dxf + matching suffix row + persistent annotation cleanup + regenerated current sheet to model space",
+    "dll_sha256":  "BA9D80C6D1D2058470BDDEC34775D7EF13D24F3D646338F589A4EE6B46D7A194",
     "source_file":  "src/panel_drawings.cpp",
-    "source_sha256_lf_utf8":  "BF5BB35BFCD0D4BABDE97CB1FFC61051A102EE45B5B11F328AD16B43FBA675FE",
+    "source_sha256_lf_utf8":  "103CCF78912A00A0CC4310DABC3C567935FAD0CC99C1439FCC8EA6F2A546FA11",
     "compiler":  "Visual Studio 2019 / v142",
-    "automated_tests":  "passed: manual checkbox timing, selected subsets, PDF/DXF paths and failures, flat-model mapping, transient cleanup, 25 aspect ratios, 100 sequential instances",
+    "automated_tests":  "passed: suffix pairing with misleading flat-state metadata, startup errors, UI selection, readable scales, annotation placement, PDF/DXF cleanup and failures, 25 aspect ratios, 100 instances",
     "native_ui_construction":  "passed in Creo 8.0.12.0",
-    "native_interactive_subset_generation":  "not yet confirmed",
-    "native_pdf_export":  "ProPDFExport status 0 for template_preview.pdf; integrated batch not yet confirmed",
-    "native_dxf_export":  "integrated flat_to_dxf batch not yet confirmed",
-    "snapshot_date":  "2026-09-08"
+    "native_interactive_subset_generation":  "new complete interactive batch not run; production collector finds all 12 main rows in user family",
+    "native_pdf_export":  "passed on isolated user-model copies, including HOOKON_1800X550_A and HOOKON_1050X1200_A",
+    "native_dxf_export":  "passed: four flat fixtures, 20 contour lines unchanged and no annotations after repeat regeneration; two 2827 family exports without text/leader/dimension entities",
+    "snapshot_date":  "2026-09-21",
+    "source_files_sha256_lf_utf8":  {
+                                        "src/panel_drawings.cpp":  "103CCF78912A00A0CC4310DABC3C567935FAD0CC99C1439FCC8EA6F2A546FA11",
+                                        "src/drawing_annotations.h":  "DC70F3F8214BE3937F18889A176AB476D5B8ED16045E3742409C610CC8D5A5A1",
+                                        "src/flat_export_cleanup.h":  "F8F123EA1CEEAF3E6D2508687BC7C08365DBE9F3F186042F1F987BB4E3BE781E"
+                                    },
+    "instance_classification":  "FLAT_SUFFIX naming pairs; flat-state metadata does not exclude folded family rows",
+    "startup_feedback":  "localized error dialogs and STARTUP_ERROR / INSTANCE_CANDIDATES logs"
 }

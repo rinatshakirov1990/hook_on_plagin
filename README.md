@@ -1,6 +1,6 @@
 # panel_drawings
 
-Creo 8 Pro/TOOLKIT DLL that creates one drawing for each selected non-flat
+Creo 8 Pro/TOOLKIT DLL that creates one drawing for each selected main
 instance of the active generic panel model, exports it to PDF, and exports its
 flat pattern to DXF for laser cutting.
 
@@ -9,7 +9,8 @@ flat pattern to DXF for laser cutting.
 ## Clone and run on another computer
 
 The repository includes the current DLL in **`bin/creo8/panel_drawings.dll`**,
-including instance selection, PDF export and flat-pattern DXF export. A normal `git clone` downloads it along with the
+including instance selection, readable view scales, annotation placement, PDF export
+and clean flat-pattern DXF export. A normal `git clone` downloads it along with the
 code, messages, test model, template and example drawings. Compilation is optional.
 
 ```text
@@ -27,15 +28,20 @@ Verified in Creo 8.0.12.0: five supplied instances processed successfully in
 26.544 seconds, with the user confirming the resulting drawings. The checked
 model, template and outputs are preserved in [examples/hook_on](examples/hook_on/README.md).
 That earlier verified DLL remains in the GitHub release `creo8-bounded-zones-v2`.
-The current bundled DLL adds instance selection and PDF/DXF export; its checksum and precise validation
+The current bundled DLL includes the September 21 fixes: suffix-based instance
+pairing even when Creo marks folded rows as flat-state, visible startup errors,
+readable view scales, detail-callout placement and DXF annotation cleanup.
+Its checksum and precise validation
 status are in [bin/creo8/build-info.json](bin/creo8/build-info.json).
 
 ## Required model and template setup
 
 1. The current Creo model must be the generic part or assembly with a Family
    Table.
-2. Each normal instance must have a sheet-metal flat-state instance named as
-   `<normal instance><FLAT_SUFFIX>`. The default suffix is `_FLAT`.
+2. Each main instance must have a matching row in the same Family Table named
+   `<main instance><FLAT_SUFFIX>`. The default suffix is `_FLAT`. This row must
+   contain the corresponding flat geometry. Pairing uses names: Creo's flat-state
+   metadata can also be set on folded rows and is not used to exclude them.
 3. The prepared drawing template must contain both drawing models:
    - the active generic model, for all bent-panel views, sections, and details;
    - the generic flat state named `<generic><FLAT_SUFFIX>`, for the flat view.
@@ -68,7 +74,10 @@ are retrieved. The folder is selected once per batch. Each successful drawing
 save is followed by a 2D PDF export named `<instance>.pdf`. The plugin then
 creates a temporary drawing from `DXF_TEMPLATE` and the matching flat instance,
 exports its current sheet to model space as `<instance>.dxf`, and erases the
-temporary drawing without saving it. The PDF viewer is not opened automatically.
+temporary drawing without saving it. Notes (including bend labels and leaders),
+symbols and shown drawing/model dimensions are hidden before regeneration/export.
+If cleanup fails, that DXF is not exported and the batch continues. The normal
+DRW and PDF keep their annotations. The PDF viewer is not opened automatically.
 
 The selector creates its controls directly through the Creo 8 API; it does not
 load a `.res` file. Translated strings are in `text/russian/panel_drawings.txt`

@@ -42,3 +42,31 @@ PanelDrawingsSelectError
 Cannot open the instance selector. See panel_drawings.log.
 #
 #
+PanelDrawingsLogError
+Cannot write panel_drawings.log. Check write access to the plugin folder.
+#
+#
+PanelDrawingsConfigError
+Check the template names in config/panel_drawings.cfg.
+#
+#
+PanelDrawingsNeedModel
+Open the generic model with a family table and run this from its model window.
+#
+#
+PanelDrawingsDirectoryError
+Select the working folder containing the model and drawing template in Creo.
+#
+#
+PanelDrawingsNeedFamily
+No family table is available. Open the generic model containing your instances.
+#
+#
+PanelDrawingsFamilyReadError
+Cannot read the family table. See panel_drawings.log.
+#
+#
+PanelDrawingsNoInstances
+No main instances found. Check the family table and FLAT_SUFFIX setting.
+#
+#

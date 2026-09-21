@@ -13,7 +13,6 @@
 #include <ProModelitem.h>
 #include <ProParameter.h>
 #include <ProPDF.h>
-#include <ProSheetmetal.h>
 #include <ProSolid.h>
 #include <ProTKRunTime.h>
 #include <ProUICmd.h>
@@ -40,13 +39,15 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "drawing_annotations.h"
+#include "flat_export_cleanup.h"
 
 namespace
 {
 std::wstring g_application_path;
 constexpr wchar_t kMessageFile[] = L"panel_drawings.txt";
 constexpr char kCommandIcon[] = "panel_drawings.png";
-constexpr char kLayoutVersion[] = "bounded_zones_v2";
+constexpr char kLayoutVersion[] = "bounded_zones_v4_readable_scales";
 
 struct TemplateRule
 {
@@ -753,11 +754,54 @@ bool BuildViewZones(std::vector<DrawingViewLayout>* layouts, FILE* log)
 double ReadableScaleAtMost(double limit)
 {
     if (!std::isfinite(limit) || limit <= 0.0) return 0.0;
+    // Work with the printed ratio, not decimal scale factors. Rounding 0.034
+    // down to 0.025 unnecessarily shrinks a view: 1:30 still fits the same box.
+    constexpr double tolerance = 1e-10;
+    if (limit < 1.0)
+    {
+        const double denominator = std::ceil((1.0 / limit) / (1.0 + tolerance));
+        const double fitted = 1.0 / denominator;
+        if (!std::isfinite(denominator) || fitted <= 0.0) return 0.0;
+
+        // Prefer familiar ratios if they cost at most 10% of the linear size.
+        // Otherwise keep the largest fitting ratio with an integer denominator.
+        // The 1:2.5 ratio is an intentional exception to integer denominators.
+        double preferred = 0.0;
+        const double decade = std::pow(10.0, std::floor(std::log10(denominator)));
+        for (double multiplier : {1.0, 1.5, 2.0, 2.5, 4.0, 5.0, 7.5, 10.0})
+        {
+            const double divisor = multiplier * decade;
+            if (divisor < 2.0 || divisor == 7.5) continue;
+            const double candidate = 1.0 / divisor;
+            if (candidate <= limit * (1.0 + tolerance)) preferred = std::max(preferred, candidate);
+        }
+        if (preferred >= fitted * (0.9 - tolerance)) return preferred;
+        // Prefer a round denominator such as 35 to 34, subject to the same
+        // size budget. This also keeps similar large panels at the same scale.
+        const double step = std::max(1.0, decade / 2.0);
+        const double rounded = 1.0 / (std::ceil(denominator / step) * step);
+        return rounded >= fitted * (0.9 - tolerance) ? rounded : fitted;
+    }
+
+    // Enlargements use familiar N:1 ratios, with integer steps in between.
+    const double fitted = std::floor(limit * (1.0 + tolerance));
+    double preferred = 1.0;
     const double decade = std::pow(10.0, std::floor(std::log10(limit)));
-    double result = decade;
-    for (double multiplier : {1.0, 2.0, 2.5, 4.0, 5.0})
-        if (multiplier * decade <= limit * (1.0 + 1e-10)) result = multiplier * decade;
-    return result;
+    for (double multiplier : {1.0, 2.0, 2.5, 4.0, 5.0, 10.0})
+    {
+        const double candidate = multiplier * decade;
+        if (candidate <= limit * (1.0 + tolerance)) preferred = std::max(preferred, candidate);
+    }
+    return preferred >= fitted * (0.9 - tolerance) ? preferred : fitted;
+}
+
+std::string ScaleRatio(double scale)
+{
+    char ratio[64] = {};
+    if (!std::isfinite(scale) || scale <= 0.0) return "invalid";
+    if (scale < 1.0) sprintf_s(ratio, "1:%.10g", 1.0 / scale);
+    else sprintf_s(ratio, "%.10g:1", scale);
+    return ratio;
 }
 
 bool FitDrawingViewScales(ProDrawing drawing, const std::vector<DrawingViewLayout>& layouts, int sheet, FILE* log)
@@ -844,6 +888,8 @@ bool FitDrawingViewScales(ProDrawing drawing, const std::vector<DrawingViewLayou
             }
         }
         if (responsive) controller.chosen = ReadableScaleAtMost(maximum);
+        Log(log, "  scale choice controller=%d limit=%.10g ratio=%s\n",
+            controller.id, maximum, ScaleRatio(controller.chosen).c_str());
         if (!std::isfinite(controller.chosen) || controller.chosen <= 0.0) measured = false;
     }
     bool applied = true;
@@ -851,7 +897,8 @@ bool FitDrawingViewScales(ProDrawing drawing, const std::vector<DrawingViewLayou
     {
         const double scale = measured ? controller.chosen : controller.original;
         if (ProDrawingViewScaleSet(drawing, controller.view, scale) != PRO_TK_NO_ERROR) applied = false;
-        Log(log, "  fit scale controller=%d old=%.6f new=%.6f\n", controller.id, controller.original, scale);
+        Log(log, "  fit scale controller=%d old=%.6f new=%.6f ratio=%s\n",
+            controller.id, controller.original, scale, ScaleRatio(scale).c_str());
     }
     if (!measured || !applied || !RegenerateSheet(drawing, sheet, log)) return false;
 
@@ -881,6 +928,8 @@ bool FitDrawingViewScales(ProDrawing drawing, const std::vector<DrawingViewLayou
                 controller.chosen = ReadableScaleAtMost(controller.chosen * factor);
                 if (controller.chosen <= 0.0 ||
                     ProDrawingViewScaleSet(drawing, controller.view, controller.chosen) != PRO_TK_NO_ERROR) return false;
+                Log(log, "  scale correction controller=%d pass=%d ratio=%s\n",
+                    controller.id, pass + 1, ScaleRatio(controller.chosen).c_str());
                 corrected = true;
             }
         }
@@ -968,6 +1017,14 @@ bool RestoreDrawingViewLayout(ProDrawing drawing, const std::vector<DrawingViewL
             !RegenerateSheet(drawing, sheet, log) ||
             !FitDrawingViewScales(drawing, layouts, sheet, log) ||
             !PositionDrawingViews(drawing, layouts, sheet, log)) return false;
+        std::vector<int> view_ids;
+        for (const auto& layout : layouts)
+            if (layout.sheet == sheet) view_ids.push_back(layout.view_id);
+        if (!drawing_annotations::Fit(drawing, sheet, view_ids, log))
+        {
+            Log(log, "ANNOTATION_ERROR sheet=%d result=FAILED\n", sheet);
+            return false;
+        }
     }
     return ProDrawingCurrentSheetSet(drawing, original_sheet) == PRO_TK_NO_ERROR;
 }
@@ -1423,6 +1480,10 @@ void ExportDxfDrawing()
         if (err == PRO_TK_NO_ERROR)
             err = ProDwgSheetRegenerate(job.dxf_drawing, sheet);
         if (err == PRO_TK_NO_ERROR)
+            err = flat_export_cleanup::Clean(job.dxf_drawing, sheet, batch.log);
+        if (err == PRO_TK_NO_ERROR)
+            err = ProDwgSheetRegenerate(job.dxf_drawing, sheet);
+        if (err == PRO_TK_NO_ERROR)
         {
             ProPath output_file = {};
             CopyWide(output_file, output_path);
@@ -1491,14 +1552,14 @@ void CreateNextDrawing()
 
     ProFaminstance instance = {};
     ProFaminstance flat = {};
-    ProBoolean is_flat = PRO_B_FALSE;
     if (!InitBatchInstance(job.drawing_name, &instance))
     {
         FailJob("CREATE_ERROR", PRO_TK_E_NOT_FOUND);
         return;
     }
-    if (!InitBatchInstance(job.flat_name, &flat) ||
-        ProFaminstanceIsFlatState(&flat, &is_flat) != PRO_TK_NO_ERROR || !is_flat)
+    // The configured suffix defines the pair. Creo's flat-state metadata is
+    // not a geometric test and can also mark folded rows as flat-state instances.
+    if (!InitBatchInstance(job.flat_name, &flat))
     {
         FailJob("FLAT_NOT_FOUND", PRO_TK_E_NOT_FOUND);
         return;
@@ -1856,10 +1917,7 @@ ProError CollectInstanceName(ProFaminstance* instance, ProError status, ProAppDa
     try
     {
         if (EndsWithName(instance->name, batch.config.flat_suffix)) return PRO_TK_NO_ERROR;
-        ProBoolean is_flat = PRO_B_FALSE;
-        const ProError err = ProFaminstanceIsFlatState(instance, &is_flat);
-        if (err != PRO_TK_NO_ERROR) return err;
-        if (!is_flat) batch.names.emplace_back(instance->name);
+        batch.names.emplace_back(instance->name);
         return PRO_TK_NO_ERROR;
     }
     catch (...) { return PRO_TK_GENERAL_ERROR; }
@@ -1900,12 +1958,8 @@ std::wstring SelectionText(const char* key, const wchar_t* fallback)
     return fallback;
 }
 
-void ShowSelectionError(ProError status, FILE* log)
+void ShowErrorMessage(std::wstring title, std::wstring message, FILE* log)
 {
-    std::wstring title = SelectionText("PanelDrawingsSelectTitle", L"Select instances");
-    std::wstring message = SelectionText("PanelDrawingsSelectError",
-        L"Cannot open the instance selector. See panel_drawings.log.");
-    message += L"\nCode: " + std::to_wstring(status);
     ProUIMessageButton* buttons = nullptr;
     const ProError alloc_err = ProArrayAlloc(1, sizeof(ProUIMessageButton), 1,
         reinterpret_cast<ProArray*>(&buttons));
@@ -1915,7 +1969,23 @@ void ShowSelectionError(ProError status, FILE* log)
     ProUIMessageButton choice = PRO_UI_MESSAGE_OK;
     const ProError display_err = ProUIMessageDialogDisplay(PROUIMESSAGE_ERROR, title.data(),
         message.data(), buttons, PRO_UI_MESSAGE_OK, &choice);
-    Log(log, "SELECTION_ERROR notification status=%d\n", display_err);
+    Log(log, "ERROR_NOTIFICATION status=%d\n", display_err);
+}
+
+void ShowSelectionError(ProError status, FILE* log)
+{
+    std::wstring message = SelectionText("PanelDrawingsSelectError",
+        L"Cannot open the instance selector. See panel_drawings.log.");
+    message += L"\nCode: " + std::to_wstring(status);
+    ShowErrorMessage(SelectionText("PanelDrawingsSelectTitle", L"Select instances"), message, log);
+}
+
+void ShowStartupError(FILE* log, const char* operation, ProError status,
+    const char* message_key, const wchar_t* fallback)
+{
+    Log(log, "STARTUP_ERROR operation=%s status=%d\n", operation, status);
+    ShowErrorMessage(SelectionText("PanelDrawingsCreate", L"Create panel drawings"),
+        SelectionText(message_key, fallback), log);
 }
 
 bool ChooseExportDirectory(
@@ -2231,40 +2301,64 @@ int RunPanelDrawings(uiCmdCmdId, uiCmdValue*, void*)
         batch->log = OpenLog();
         if (batch->log == nullptr)
         {
-            ProTKPrintf("Panel drawings: cannot write panel_drawings.log in TEXT_DIR\n");
+            ShowStartupError(nullptr, "open_log", PRO_TK_CANT_WRITE,
+                "PanelDrawingsLogError", L"Cannot write panel_drawings.log. Check write access to the plugin folder.");
             return 0;
         }
         if (!LoadConfig(&batch->config, batch->log))
         {
-            ProTKPrintf("Panel drawings: check config/panel_drawings.cfg\n");
+            ShowStartupError(batch->log, "read_config", PRO_TK_BAD_INPUTS,
+                "PanelDrawingsConfigError", L"Check the template names in config/panel_drawings.cfg.");
             return 0;
         }
         ProPath directory = {};
         ProFamtable table = {};
-        if (ProMdlCurrentGet(&batch->generic_model) != PRO_TK_NO_ERROR ||
-            batch->generic_model == nullptr ||
-            ProMdlTypeGet(batch->generic_model, &batch->generic_type) != PRO_TK_NO_ERROR ||
-            (batch->generic_type != PRO_MDL_PART && batch->generic_type != PRO_MDL_ASSEMBLY) ||
-            ProMdlWindowGet(batch->generic_model, &batch->source_window) != PRO_TK_NO_ERROR ||
-            ProDirectoryCurrentGet(directory) != PRO_TK_NO_ERROR ||
-            ProFamtableInit(batch->generic_model, &table) != PRO_TK_NO_ERROR ||
-            ProFamtableCheck(&table) != PRO_TK_NO_ERROR)
+        ProError status = ProMdlCurrentGet(&batch->generic_model);
+        if (status != PRO_TK_NO_ERROR || batch->generic_model == nullptr)
         {
-            ProTKPrintf("Panel drawings: activate a generic part/assembly with a family table\n");
+            ShowStartupError(batch->log, "current_model", status != PRO_TK_NO_ERROR ? status : PRO_TK_E_NOT_FOUND,
+                "PanelDrawingsNeedModel", L"Activate the generic part or assembly with a family table, then run this command from its model window.");
             return 0;
         }
+        status = ProMdlTypeGet(batch->generic_model, &batch->generic_type);
+        if (status != PRO_TK_NO_ERROR ||
+            (batch->generic_type != PRO_MDL_PART && batch->generic_type != PRO_MDL_ASSEMBLY))
+        {
+            ShowStartupError(batch->log, "model_type", status != PRO_TK_NO_ERROR ? status : PRO_TK_INVALID_TYPE,
+                "PanelDrawingsNeedModel", L"Activate the generic part or assembly with a family table, then run this command from its model window.");
+            return 0;
+        }
+        auto check = [&](ProError err, const char* operation, const char* key, const wchar_t* fallback)
+        {
+            if (err == PRO_TK_NO_ERROR) return true;
+            ShowStartupError(batch->log, operation, err, key, fallback);
+            return false;
+        };
+        if (!check(ProMdlWindowGet(batch->generic_model, &batch->source_window), "model_window",
+                "PanelDrawingsNeedModel", L"Activate the generic part or assembly with a family table, then run this command from its model window.") ||
+            !check(ProDirectoryCurrentGet(directory), "working_directory",
+                "PanelDrawingsDirectoryError", L"Cannot read the working directory. Select the folder with the model and drawing template in Creo.") ||
+            !check(ProFamtableInit(batch->generic_model, &table), "family_init",
+                "PanelDrawingsNeedFamily", L"Open the generic model with a nonempty family table. The active model has no available family table.") ||
+            !check(ProFamtableCheck(&table), "family_check",
+                "PanelDrawingsNeedFamily", L"Open the generic model with a nonempty family table. The active model has no available family table.")) return 0;
         batch->generic_name = ModelName(batch->generic_model);
         batch->working_directory = directory;
+        Log(batch->log, "STARTUP_MODEL name=%S type=%d directory=%S\n",
+            batch->generic_name.c_str(), batch->generic_type, directory);
         const ProError err = ProFamtableInstanceVisit(&table, CollectInstanceName, nullptr, batch.get());
         if (err != PRO_TK_NO_ERROR || batch->generic_name.empty())
         {
-            Log(batch->log, "FAIL collect family table status=%d\n", err);
-            ProTKPrintf("Panel drawings: cannot read family table; see panel_drawings.log\n");
+            ShowStartupError(batch->log, "collect_instances", err != PRO_TK_NO_ERROR ? err : PRO_TK_INVALID_NAME,
+                "PanelDrawingsFamilyReadError", L"Cannot read the family table. See panel_drawings.log.");
             return 0;
         }
+        Log(batch->log, "INSTANCE_CANDIDATES count=%zu flat_suffix=%S classification=name_suffix\n",
+            batch->names.size(), batch->config.flat_suffix.c_str());
         if (batch->names.empty())
         {
-            ProTKPrintf("Panel drawings: no normal instances in the family table\n");
+            ShowStartupError(batch->log, "no_instances", PRO_TK_EMPTY,
+                "PanelDrawingsNoInstances", L"No main instances were found. Check the family table and FLAT_SUFFIX in config/panel_drawings.cfg.");
             return 0;
         }
         std::vector<std::wstring> chosen;
@@ -2395,6 +2489,7 @@ static int InitializePlugin(
     return status == PRO_TK_NO_ERROR ? 0 : static_cast<int>(status);
 }
 
+#ifndef PANEL_DRAWINGS_NATIVE_PROBE
 extern "C" __declspec(dllexport) int user_initialize(
     int argc, char* argv[], char* version, char* build, wchar_t errbuf[80])
 {
@@ -2425,3 +2520,4 @@ extern "C" __declspec(dllexport) void user_terminate()
         fclose(log);
     }
 }
+#endif
